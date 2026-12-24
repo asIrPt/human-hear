@@ -457,6 +457,12 @@
     if (textOverride !== undefined) voiceText.value = text;
     updateCount();
 
+    // 纯文字分析：停掉还在进行的录音，并清空语音区。
+    // resetVoice 会让 voiceEpoch +1，所以刚停下的录音 onstop 回来时会被丢弃，不会事后写回。
+    if (voice.recorder && voice.recorder.state !== 'inactive') stopRecording();
+    if (voice.sysRecorder && voice.sysRecorder.state !== 'inactive') stopSystemRecording();
+    resetVoice();
+
     setBusy(true);
     try {
       const resp = await fetch('/api/analyze', {
@@ -896,12 +902,9 @@
     }
   });
 
-  // 点示例：只看文字，先把已选的语音清掉，避免误用
+  // 点示例：只看文字（analyzeTextMode 里会停掉在录的、清空语音区）
   document.querySelectorAll('.sample').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (voice.payload) resetVoice();
-      analyzeTextMode(btn.dataset.text);
-    });
+    btn.addEventListener('click', () => analyzeTextMode(btn.dataset.text));
   });
 
   // 语音：文件选择 / 拖拽 / 录音

@@ -207,27 +207,66 @@ async function handleTestLLM(req, res) {
   }
 }
 
-// 只接受同源页面或本机脚本发来的 API 请求：带了 Origin 头就必须与 Host 同主机名。
-// 挡住「恶意网页在浏览器里偷偷 POST 127.0.0.1」和 DNS rebinding；curl 等不带 Origin 的本地脚本不受影响。
-function isSameOriginRequest(req) {
+// ── 来源校验 ──────────────────────────────────────────────────────────
+// 1) Host 白名单：只认 loopback（127.0.0.1 / localhost / [::1]）和实际绑定的地址。
+//    DNS rebinding（Host: evil.example）在入口就被 403，根本进不到路由。
+//    确需经由受信反代 / Tailscale 访问时，用环境变量 ALLOWED_HOSTS 显式追加（逗号分隔）。
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const ALLOWED_HOSTNAMES = new Set(LOOPBACK_HOSTNAMES);
+if (HOST && HOST !== '0.0.0.0' && HOST !== '::') ALLOWED_HOSTNAMES.add(HOST.toLowerCase());
+for (const item of String(process.env.ALLOWED_HOSTS || '').split(',')) {
+  const name = item.trim().toLowerCase();
+  if (name) ALLOWED_HOSTNAMES.add(name);
+}
+
+/** 解析 Host 头（支持 [::1]:5183 形式），格式不对返回 null */
+function parseHostHeader(value) {
+  const raw = String(value || '').trim().toLowerCase();
+  if (!raw) return null;
+  let m = raw.match(/^(\[[0-9a-f:.]+\])(?::(\d+))?$/i);
+  if (m) return { hostname: m[1], port: m[2] ? Number(m[2]) : null };
+  if (raw.includes('[') || raw.includes(']')) return null;
+  m = raw.match(/^([a-z0-9.-]+)(?::(\d+))?$/);
+  if (!m) return null;
+  return { hostname: m[1], port: m[2] ? Number(m[2]) : null };
+}
+
+/**
+ * 2) 同源校验（按完整 origin）：带了 Origin 就必须和 Host 同主机名、同端口（scheme 默认端口也要对上），
+ *    且 loopback 只接受 http。没有 Origin 的请求（curl、同页导航）交给 Host 白名单把关。
+ */
+function isSameOriginRequest(req, hostInfo) {
   const origin = req.headers.origin;
   if (!origin) return true;
+  let o;
   try {
-    const originHost = new URL(origin).hostname.toLowerCase();
-    const reqHost = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
-    return originHost === reqHost;
+    o = new URL(origin);
   } catch {
-    return false; // Origin: null 等
+    return false; // Origin: null 或非法值
   }
+  if (o.protocol !== 'http:' && o.protocol !== 'https:') return false;
+  const originHost = o.hostname.toLowerCase();
+  if (originHost !== hostInfo.hostname) return false;
+  const originPort = o.port ? Number(o.port) : o.protocol === 'https:' ? 443 : 80;
+  const hostPort = hostInfo.port ?? (o.protocol === 'https:' ? 443 : 80);
+  if (originPort !== hostPort) return false;
+  // 本机服务只跑 http；只有非 loopback 的放行主机（受信反代 / Tailscale）才接受 https
+  if (LOOPBACK_HOSTNAMES.has(originHost) && o.protocol !== 'http:') return false;
+  return true;
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
-  const pathname = url.pathname;
-
   try {
+    const hostInfo = parseHostHeader(req.headers.host);
+    if (!hostInfo || !ALLOWED_HOSTNAMES.has(hostInfo.hostname)) {
+      sendJson(res, 403, { ok: false, error: 'Forbidden: host not allowed' });
+      return;
+    }
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const pathname = url.pathname;
+
     if (pathname.startsWith('/api/')) {
-      if (!isSameOriginRequest(req)) {
+      if (!isSameOriginRequest(req, hostInfo)) {
         sendJson(res, 403, { ok: false, error: 'Forbidden: cross-origin request' });
         return;
       }

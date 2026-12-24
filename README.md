@@ -133,5 +133,6 @@ human-hear/
 ## 安全边界
 
 - 服务只监听 `127.0.0.1`，**不要直接暴露到公网**，也不要用反代把它挂到公网。
-- `/api/*` 会校验请求的 `Origin` 与 `Host` 是否同主机名，别的网站无法在浏览器里跨站调用它（curl 等不带 Origin 的本地脚本不受影响）。
+- 所有请求先过 **Host 白名单**：只认 `127.0.0.1` / `localhost` / `[::1]` 以及 `HOST` 实际绑定的地址；`Host: evil.example` 这类 DNS rebinding 直接 403。确实要经受信反代 / Tailscale 访问时，启动加 `ALLOWED_HOSTS=你的域名`（逗号分隔多个）显式放行。
+- 带了 `Origin` 的请求按**完整 origin** 校验：协议（loopback 只接受 http）、主机名、端口都要与 `Host` 一致；别的端口上的本机页面（如 `Origin: http://127.0.0.1:9999`）、跨站页面、`Origin: null` 都是 403；`/api/*` 的 POST 还要求 `Content-Type: application/json`（否则 415）。curl 等不带 Origin 的本地脚本不受影响。
 - `llm.baseUrl` 是使用者自己填的，服务端会向它发请求——这等于一个受控的对外请求口，只适合在本机/可信环境自用。
