@@ -1,6 +1,6 @@
 {
   "name": "human-hear",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "居心“可”测（human-hear）：文字 + 语气（语音，含本地 ASR 转写）分析，规则打底 + LLM 可选增强的本地 Web 应用",
   "type": "module",
   "private": true,

@@ -277,7 +277,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET' && pathname === '/api/health') {
-      sendJson(res, 200, { ok: true, name: 'human-hear', version: '0.3.0' });
+      sendJson(res, 200, { ok: true, name: 'human-hear', version: '0.3.1' });
       return;
     }
     if (req.method === 'GET' && pathname === '/api/asr-status') {
