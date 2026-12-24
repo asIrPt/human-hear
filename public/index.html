@@ -28,11 +28,16 @@
   <main class="layout">
     <div class="col-main">
       <section class="panel input-panel">
+        <div class="input-modes" role="group" aria-label="输入类型">
+          <button class="seg active" type="button" data-input="single">单句 · 语音</button>
+          <button class="seg" type="button" data-input="chat">聊天记录 · 200 条内</button>
+        </div>
         <div class="panel-head">
-          <h2>把 TA 的话放进来</h2>
+          <h2 id="panelTitle">把 TA 的话放进来</h2>
           <span id="charCount" class="counter">0 字</span>
         </div>
 
+        <div id="singlePane">
         <label id="dropZone" class="drop-zone" for="audioFile">
           <input id="audioFile" type="file" accept="audio/*,video/mp4,video/webm,video/ogg" hidden />
           <svg class="dz-icon" viewBox="0 0 48 48" aria-hidden="true">
@@ -77,6 +82,17 @@
           <button class="chip sample" type="button" data-text="在吗？想问你个事，不知道方不方便。">在吗？想问你个事</button>
           <button class="chip sample" type="button" data-text="呵呵，厉害了。">呵呵，厉害了。</button>
         </div>
+        </div>
+
+        <div id="chatPane" hidden>
+          <label class="field-label" for="chatInput">粘贴聊天记录<span class="field-sub"> — 每句用「昵称：内容」开头；也能直接贴 QQ / 微信导出的文本（带时间的格式会自动识别，支持多行消息）</span></label>
+          <textarea id="chatInput" class="chat-input" placeholder="张三：改天再说吧，最近有点忙。&#10;李四：行吧，随便你。&#10;张三：呵呵，厉害了。&#10;&#10;—— 或导出格式 ——&#10;张三 2024-05-01 21:03:12&#10;没事，你忙吧。&#10;&#10;李四 2024-05-01 21:04:02&#10;行吧，随便你。" maxlength="200000"></textarea>
+          <div class="samples">
+            <span class="samples-label">试试示例</span>
+            <button class="chip chat-sample" type="button">群聊 12 条（混合信号）</button>
+          </div>
+          <p class="hint chat-hint">最多 200 条 · 本地规则逐条提示；配置了 LLM 时会挑最值得留意的几条带上文精判，并生成整体概览</p>
+        </div>
 
         <div class="input-actions">
           <button id="clearBtn" class="btn ghost" type="button">清空</button>
@@ -117,7 +133,7 @@
   </main>
 
   <footer class="foot">
-    human-hear 0.3.1 · 本地运行，文字与语音只留在本机（仅在你配置了模型接口时发给它）·
+    human-hear 0.4.0 · 本地运行，文字与语音只留在本机（仅在你配置了模型接口时发给它）·
     <span>提示仅基于文字与语气信号，脱离上下文可能误读，请以真实沟通为准。</span>
   </footer>
 

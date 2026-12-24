@@ -19,6 +19,11 @@
   const recordLabel = $('recordLabel');
   const sysRecordBtn = $('sysRecordBtn');
   const sysRecordLabel = $('sysRecordLabel');
+  const singlePane = $('singlePane');
+  const chatPane = $('chatPane');
+  const chatInput = $('chatInput');
+  const panelTitle = $('panelTitle');
+  const inputHint = $('inputHint');
   const asrToggle = $('asrToggle');
   const asrStatus = $('asrStatus');
 
@@ -42,6 +47,43 @@
   let llmConfig = loadLLM();
   let history = loadHistory();
   let busy = false;
+  let inputMode = 'single'; // 'single' 单句/语音 | 'chat' 聊天记录
+
+  const CHAT_SAMPLE = `张三 2024-05-01 21:03:12
+改天再说吧，最近有点忙。
+
+李四 2024-05-01 21:04:02
+行吧，随便你。
+
+张三 2024-05-01 21:04:40
+呵呵，厉害了。
+
+李四 2024-05-01 21:05:10
+你总是这样，每次都把事拖着。
+
+王五 2024-05-01 21:06:00
+要不我来定个时间？大家有空吗？
+
+李四 2024-05-01 21:06:25
+随便。
+
+王五 2024-05-01 21:06:40
+@李四 你别生气，张三可能最近确实忙。
+
+张三 2024-05-01 21:07:15
+没事，我无所谓。你们定吧。
+
+李四 2024-05-01 21:08:00
+算了，当我没说。
+
+王五 2024-05-01 21:08:30
+别啊，说清楚就好了。
+
+张三 2024-05-01 21:09:10
+真的没事，你忙吧。
+
+李四 2024-05-01 21:10:00
+好。`;
 
   // 语音代次：清空/换文件时 +1；还在解码或刚停下的旧录音发现代次变了就丢弃，不再弹回输入框
   let voiceEpoch = 0;
@@ -122,8 +164,12 @@
   }
 
   function updateCount() {
-    const len = [...voiceText.value.trim()].length;
+    const len = [...(inputMode === 'chat' ? chatInput.value : voiceText.value).trim()].length;
     charCount.textContent = `${len} 字`;
+  }
+
+  function baseActionLabel() {
+    return inputMode === 'chat' ? '分析聊天' : '听一听';
   }
 
   function setBusy(v) {
@@ -131,7 +177,31 @@
     analyzeBtn.disabled = v;
     analyzeBtn.classList.toggle('loading', v);
     analyzeBtn.querySelector('.spinner').hidden = !v;
-    analyzeBtn.querySelector('.btn-label').textContent = v ? '正在听…' : '听一听';
+    analyzeBtn.querySelector('.btn-label').textContent = v
+      ? inputMode === 'chat'
+        ? '正在分析…'
+        : '正在听…'
+      : baseActionLabel();
+  }
+
+  function setInputMode(next) {
+    inputMode = next;
+    document.querySelectorAll('.seg').forEach((b) => b.classList.toggle('active', b.dataset.input === inputMode));
+    singlePane.hidden = inputMode !== 'single';
+    chatPane.hidden = inputMode !== 'chat';
+    panelTitle.textContent = inputMode === 'chat' ? '把聊天记录贴进来' : '把 TA 的话放进来';
+    inputHint.textContent =
+      inputMode === 'chat'
+        ? '最多 200 条 · 先本地规则逐条看，配置了 LLM 再挑重点精判并生成概览 · 结果只是提示卡，不是定论'
+        : '有语音就听语气，只有文字就看字面之外 · 结果只是一张提示卡，不是定论';
+    if (inputMode === 'chat') {
+      // 切到聊天模式时把还在进行的录音停掉并作废，别在后台继续录
+      if (voice.recorder && voice.recorder.state !== 'inactive') stopRecording();
+      if (voice.sysRecorder && voice.sysRecorder.state !== 'inactive') stopSystemRecording();
+      voiceEpoch += 1;
+    }
+    if (!busy) analyzeBtn.querySelector('.btn-label').textContent = baseActionLabel();
+    updateCount();
   }
 
   function timeLabel(ts) {
@@ -520,12 +590,189 @@
     }
   }
 
-  // 有语音就走语音分析（文字作为可选转写），没有语音则只分析文字
+  // 聊天模式 → 聊天分析；单句模式：有语音走语音（文字作可选转写），没语音只分析文字
   function analyze(textOverride) {
+    if (inputMode === 'chat') return analyzeChatMode();
     if (textOverride !== undefined) return analyzeTextMode(textOverride);
     if (voice.payload) return analyzeVoiceMode();
     if (voiceText.value.trim()) return analyzeTextMode();
     voiceText.focus();
+  }
+
+  // ── 聊天记录分析 ────────────────────────────────────────────
+  async function analyzeChatMode() {
+    const raw = chatInput.value.trim();
+    if (!raw) {
+      chatInput.focus();
+      return;
+    }
+    if (busy) return;
+    setBusy(true);
+    try {
+      const resp = await fetch('/api/analyze-chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ raw, llm: hasLLM() ? llmConfig : null }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        renderError(data.error || `请求失败（${resp.status}）`);
+        return;
+      }
+      renderChatResult(data.result);
+    } catch (err) {
+      renderError(`连接本机服务失败：${err.message}。请确认 npm start 仍在运行。`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function renderChatMessageCard(m) {
+    const badge = (lv) =>
+      `<span class="likelihood ${lv}">${LIKELIHOOD_TEXT[lv] || '有可能'}</span>`;
+    const subs = (m.subtexts || []).length
+      ? `<ul class="subtext-list">${m.subtexts
+          .map(
+            (s) => `<li>${badge(s.likelihood)}<div><p class="meaning">${escapeHtml(s.meaning)}</p>${
+              s.why ? `<p class="why">依据：${escapeHtml(s.why)}</p>` : ''
+            }</div></li>`
+          )
+          .join('')}</ul>`
+      : `<p class="empty-note">没测出什么特别的心思，听起来就是字面意思。</p>`;
+    const cues = (m.cues || []).length
+      ? `<div class="ci-cues">${m.cues
+          .map(
+            (c) =>
+              `<span class="ci-cue" title="${escapeHtml(c.note || '')}">${escapeHtml(c.group)} · ${escapeHtml(c.label)}</span>`
+          )
+          .join('')}</div>`
+      : '';
+    return `
+      <div class="ci-verdict level-${escapeHtml(m.level)}">
+        <b>${escapeHtml(m.verdictText || '')}</b>
+        <span class="score-tag">${m.source === 'rules+llm' ? `LLM 精判 · 规则分 ${escapeHtml(m.score ?? '')}` : `信号分 ${escapeHtml(m.score ?? '')}`}</span>
+        ${m.contextNotes && m.contextNotes.length ? `<span class="ci-ctx">${escapeHtml(m.contextNotes.join('；'))}</span>` : ''}
+      </div>
+      <p class="ci-summary">${escapeHtml(m.summary || '')}</p>
+      ${m.llmNote ? `<div class="notice warn">${escapeHtml(m.llmNote)}</div>` : ''}
+      ${subs}
+      ${cues}
+      ${m.reply ? `<div class="reply-card"><h4>可以这样回</h4><p>${escapeHtml(m.reply)}</p></div>` : ''}`;
+  }
+
+  function renderChatResult(r) {
+    resultSection.hidden = false;
+    const isLLM = r.source === 'rules+llm';
+    const notices = [];
+    if (r.llmError) {
+      notices.push(`<div class="notice warn">LLM 部分失败，已退回本地规则结果：${escapeHtml(r.llmError)}</div>`);
+    }
+
+    const overviewHtml = r.overview
+      ? `<div class="overview-card">
+          <div class="ov-top">
+            <span class="ov-badge">整体概览</span>
+            ${r.overview.mood ? `<span class="ov-mood">${escapeHtml(r.overview.mood)}</span>` : ''}
+          </div>
+          ${r.overview.overview ? `<p class="ov-text">${escapeHtml(r.overview.overview)}</p>` : ''}
+          ${
+            (r.overview.dynamics || []).length
+              ? `<ul class="ov-dyn">${r.overview.dynamics
+                  .map((d) => `<li><b>${escapeHtml(d.speaker)}</b>：${escapeHtml(d.note)}</li>`)
+                  .join('')}</ul>`
+              : ''
+          }
+          ${r.overview.advice ? `<p class="ov-advice">建议：${escapeHtml(r.overview.advice)}</p>` : ''}
+        </div>`
+      : '';
+
+    const speakersHtml = (r.speakers || [])
+      .map(
+        (s) => `
+        <div class="speaker-card">
+          <div class="sp-head"><span class="sp-name">${escapeHtml(s.name)}</span><span class="sp-count">${s.count} 条</span></div>
+          <div class="sp-stats">很可能 ${s.high} · 可能 ${s.medium} · 字面 ${s.low}</div>
+          <div class="sp-tags">${
+            (s.topLabels || []).length
+              ? s.topLabels.map((l) => `<span class="sp-tag">${escapeHtml(l.label)} ×${l.count}</span>`).join('')
+              : '<span class="sp-tag muted">没有命中信号</span>'
+          }</div>
+        </div>`
+      )
+      .join('');
+
+    const highlightsHtml = (r.highlights || []).length
+      ? r.highlights
+          .map(
+            (h) => `
+        <div class="hl-card level-${escapeHtml(h.level)}">
+          <div class="hl-top">
+            <span class="hl-pos">#${h.i + 1}</span>
+            <span class="hl-sender">${escapeHtml(h.sender)}${h.time ? ` · ${escapeHtml(h.time)}` : ''}</span>
+            <span class="hl-verdict">${escapeHtml(h.verdictText || '')}${h.refined ? ' · LLM 精判' : ''}</span>
+          </div>
+          ${h.prev ? `<p class="hl-prev">上一句 · ${escapeHtml(h.prev.sender)}：${escapeHtml(h.prev.text)}</p>` : ''}
+          <p class="hl-text">“${escapeHtml(h.text)}”</p>
+          <ul class="hl-subs">${(h.subtexts || [])
+            .map(
+              (s) =>
+                `<li><span class="hl-lk">${LIKELIHOOD_TEXT[s.likelihood] || '有可能'}</span>${escapeHtml(s.meaning)}</li>`
+            )
+            .join('')}</ul>
+          ${
+            (h.cues || []).length
+              ? `<p class="hl-cues">线索：${h.cues.map((c) => escapeHtml(`${c.group}·${c.label}`)).join('、')}</p>`
+              : ''
+          }
+          ${h.reply ? `<p class="hl-reply">可以这样回：${escapeHtml(h.reply)}</p>` : ''}
+        </div>`
+          )
+          .join('')
+      : '<p class="empty-note">这段对话里没有哪条消息命中明显信号。</p>';
+
+    const timelineHtml = (r.messages || [])
+      .map(
+        (m) => `
+        <details class="ci-item level-${escapeHtml(m.level)}${m.keyMoment ? ' key' : ''}">
+          <summary>
+            <span class="ci-dot ${escapeHtml(m.level)}"></span>
+            <span class="ci-meta">${m.time ? `<span class="ci-time">${escapeHtml(m.time)}</span>` : ''}<span class="ci-sender">${escapeHtml(m.sender)}</span></span>
+            <span class="ci-text">${escapeHtml(m.text)}</span>
+            ${m.level !== 'low' ? `<span class="ci-tag ${escapeHtml(m.level)}">${escapeHtml(m.verdictText)}</span>` : ''}
+            ${m.refined ? '<span class="ci-tag llm">LLM</span>' : ''}
+          </summary>
+          <div class="ci-body">${renderChatMessageCard(m)}</div>
+        </details>`
+      )
+      .join('');
+
+    resultSection.innerHTML = `
+      <div class="chat-head">
+        <div>
+          <div class="chat-title">聊天记录分析</div>
+          <p class="chat-sub">${r.count} 条消息 · ${r.speakersCount} 位发言人 · ${isLLM ? '本地规则 + LLM' : '本地规则'}</p>
+        </div>
+        <button id="copyChatBtn" class="link-btn" type="button">复制结果</button>
+      </div>
+      <div class="result-body">
+        ${notices.join('')}
+        ${overviewHtml}
+        <div class="block">
+          <h4>说话人</h4>
+          <div class="speaker-grid">${speakersHtml}</div>
+        </div>
+        <div class="block">
+          <h4>最值得留意的几条<small>带上一句上下文</small></h4>
+          <div class="hl-list">${highlightsHtml}</div>
+        </div>
+        <div class="block">
+          <h4>全部消息<small>点任意一条看它的提示卡</small></h4>
+          <div class="chat-timeline">${timelineHtml}</div>
+        </div>
+      </div>`;
+
+    const copyBtn = $('copyChatBtn');
+    if (copyBtn) copyBtn.addEventListener('click', () => copyResult(copyBtn));
   }
 
   function renderError(message) {
@@ -885,12 +1132,38 @@
   analyzeBtn.addEventListener('click', () => analyze());
 
   clearBtn.addEventListener('click', () => {
+    if (inputMode === 'chat') {
+      chatInput.value = '';
+      updateCount();
+      chatInput.focus();
+      return;
+    }
     if (voice.recorder && voice.recorder.state !== 'inactive') stopRecording();
     if (voice.sysRecorder && voice.sysRecorder.state !== 'inactive') stopSystemRecording();
     resetVoice();
     voiceText.value = '';
     updateCount();
     voiceText.focus();
+  });
+
+  // 输入类型切换：单句 · 语音 / 聊天记录
+  document.querySelectorAll('.seg').forEach((b) => {
+    b.addEventListener('click', () => setInputMode(b.dataset.input));
+  });
+
+  chatInput.addEventListener('input', updateCount);
+  chatInput.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      analyzeChatMode();
+    }
+  });
+  document.querySelectorAll('.chat-sample').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      chatInput.value = CHAT_SAMPLE;
+      updateCount();
+      analyzeChatMode();
+    });
   });
 
   voiceText.addEventListener('input', updateCount);
@@ -982,5 +1255,5 @@
   refreshEnginePill();
   refreshAsrStatus();
   renderHistory();
-  updateCount();
+  setInputMode('single');
 })();

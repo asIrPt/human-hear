@@ -3,9 +3,10 @@ import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { analyzeText, composeResult } from './lib/rules.mjs';
-import { analyzeWithLLM, mergeResults, testLLM } from './lib/llm.mjs';
+import { analyzeWithLLM, mergeResults, testLLM, chatOverview } from './lib/llm.mjs';
 import { TARGET_RATE, extractFrames, pcm16ToFloat, buildProsody, prosodyToCues } from './lib/prosody.mjs';
 import { transcribePcm, asrStatus } from './lib/asr.mjs';
+import { parseChat, analyzeChat, summarizeChat, MAX_CHAT_MESSAGES } from './lib/chat.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -14,6 +15,8 @@ const HOST = process.env.HOST || '127.0.0.1';
 const MAX_BODY = 256 * 1024;
 // 语音：16k 单声道 Int16，3 分钟约 5.8MB，base64 后约 7.7MB
 const MAX_VOICE_BODY = 14 * 1024 * 1024;
+// 聊天记录：200 条 × 每条几千字也够用
+const MAX_CHAT_BODY = 2 * 1024 * 1024;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -196,6 +199,88 @@ async function handleAnalyzeVoice(req, res) {
   }
 }
 
+async function handleAnalyzeChat(req, res) {
+  const body = await readBody(req, MAX_CHAT_BODY);
+  const raw = String(body.raw ?? '').trim();
+  if (!raw) {
+    sendJson(res, 400, { ok: false, error: '请先粘贴聊天记录' });
+    return;
+  }
+
+  const parsed = parseChat(raw);
+  if (!parsed.length) {
+    sendJson(res, 400, {
+      ok: false,
+      error: '没认出聊天格式。支持：①「昵称 2024-05-01 21:03:12」下一行写内容；②「2024-05-01 21:03:12 昵称(123456)」；③「[21:03] 昵称：内容」；④「昵称：内容」',
+    });
+    return;
+  }
+  if (parsed.length > MAX_CHAT_MESSAGES) {
+    sendJson(res, 400, {
+      ok: false,
+      error: `聊天记录有 ${parsed.length} 条，先控制在 ${MAX_CHAT_MESSAGES} 条以内（可以截取最要紧的一段）`,
+    });
+    return;
+  }
+
+  const chat = analyzeChat(raw);
+  const cfg = body.llm && typeof body.llm === 'object' ? body.llm : null;
+  const useLLM = Boolean(cfg && cfg.apiKey && cfg.baseUrl && cfg.model);
+
+  if (useLLM) {
+    const errors = [];
+
+    // 1) 精判：规则分最高的几条，带最近 6 条上文让模型出卡片
+    const targets = chat.messages
+      .filter((m) => m.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6);
+    for (const msg of targets) {
+      const context = chat.messages
+        .slice(Math.max(0, msg.i - 6), msg.i)
+        .map((m) => `${m.sender}${m.time ? `(${m.time})` : ''}: ${m.text}`)
+        .join('\n');
+      try {
+        const llm = await analyzeWithLLM(msg.text, msg, cfg, context);
+        const merged = mergeResults(msg, llm);
+        Object.assign(msg, {
+          level: merged.level,
+          verdictText: merged.verdictText,
+          summary: merged.summary,
+          subtexts: merged.subtexts,
+          reply: merged.reply,
+          tip: merged.tip,
+          llmNote: merged.llmNote || '',
+          source: 'rules+llm',
+          refined: true,
+        });
+      } catch (err) {
+        errors.push(err.message || String(err));
+        break; // 接口级失败就不继续逐条重试
+      }
+    }
+
+    // 2) 整体概览
+    try {
+      chat.overview = await chatOverview(chat.messages, cfg);
+    } catch (err) {
+      errors.push(err.message || String(err));
+    }
+
+    // 精判可能改了 level：重新聚合说话人与关键片段
+    const summary = summarizeChat(chat.messages);
+    chat.speakers = summary.speakers;
+    chat.highlights = summary.highlights;
+    if (chat.overview && Array.isArray(chat.overview.keyIndices)) {
+      for (const m of chat.messages) m.keyMoment = chat.overview.keyIndices.includes(m.i);
+    }
+    chat.source = chat.messages.some((m) => m.refined) || chat.overview ? 'rules+llm' : 'rules';
+    chat.llmError = [...new Set(errors)].slice(0, 2).join('；');
+  }
+
+  sendJson(res, 200, { ok: true, result: chat });
+}
+
 async function handleTestLLM(req, res) {
   const body = await readBody(req);
   const cfg = body.llm && typeof body.llm === 'object' ? body.llm : {};
@@ -277,7 +362,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET' && pathname === '/api/health') {
-      sendJson(res, 200, { ok: true, name: 'human-hear', version: '0.3.1' });
+      sendJson(res, 200, { ok: true, name: 'human-hear', version: '0.4.0' });
       return;
     }
     if (req.method === 'GET' && pathname === '/api/asr-status') {
@@ -290,6 +375,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/api/analyze-voice') {
       await handleAnalyzeVoice(req, res);
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/api/analyze-chat') {
+      await handleAnalyzeChat(req, res);
       return;
     }
     if (req.method === 'POST' && pathname === '/api/test-llm') {

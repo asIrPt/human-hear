@@ -26,6 +26,11 @@ npm start        # 等价于 node server.mjs
 - **语音 + 自动转写（ASR）**：文字留空且勾选「自动识别语音内容」时，服务端把音频交给本机的 ASR 服务转写成文字，再拿去算语速、跑文字规则，和语气信号一起判断。
 - **语音 + 手填文字**：手动在「文字（可选）」里写的内容优先于 ASR（手填了就不调 ASR），适合自动识别有错字时纠正。
 - **纯文字**：只贴文字就只做文字分析。
+- **聊天记录（≤200 条）**：输入区切到「聊天记录 · 200 条内」，粘贴群聊/对话记录：
+  - 支持格式：`昵称 2024-05-01 21:03:12`（下一行写内容，可多行）、`2024-05-01 21:03:12 昵称(123456)`、`[21:03] 昵称：内容`、`昵称：内容`；解析成每条带说话人的消息，超过 200 条会提示截取。
+  - **本地规则逐条**：每条消息跑一遍规则，并对短回复做上下文修正——上一句带情绪（不满/施压/反讽/委屈）时「哦/嗯/好」这类短回复分量上调（新增「紧张语境下的短回复」信号），上一句语气正常时短回复权重下调。
+  - **结果**：说话人卡片（发言数、各档数量、常命中的信号）、最值得留意的几条（Top 8，带上一句上下文与依据）、全部消息时间线（按档着色，点开任意一条看完整提示卡）。
+  - **LLM 增强（设置里配了接口时自动开启）**：对规则分最高的 6 条带最近 6 条上文精判（`/api/analyze` 同一套 prompt +【上文】），再对整段对话出「整体概览」（气氛、各人状态、最值得留意的消息序号、建议）；文本超长时按 12000 字预算分块再合并。任何一步失败都退回本地规则结果并提示原因。
 
 语音的处理方式：
 
@@ -90,7 +95,8 @@ human-hear/
 │  ├─ rules.mjs          # 文字规则引擎 + 统一评分/卡片组装 composeResult
 │  ├─ prosody.mjs        # 语气分析：逐帧测量、prosody 统计、语气 → 提示信号
 │  ├─ asr.mjs            # 本地 ASR 客户端：PCM → WAV → AI-hear ASR 服务转写
-│  └─ llm.mjs            # LLM 增强层：prompt、OpenAI 兼容调用、结果合并
+│  ├─ chat.mjs           # 聊天记录：解析、逐条规则 + 上下文修正、说话人聚合、关键片段
+│  └─ llm.mjs            # LLM 增强层：单句 prompt、聊天概览 prompt、OpenAI 兼容调用、结果合并
 ├─ public/
 │  ├─ index.html
 │  ├─ style.css
@@ -127,6 +133,9 @@ human-hear/
 - `POST /api/analyze-voice` `{ audio: base64(Int16LE mono 16k), text?, asr?, llm? }` → `{ ok, result, llmError }`
   - `text` 非空：以手填文字为准，不调用 ASR；`text` 为空且 `asr !== false`：自动 ASR 转写
   - `result.asr` 为识别结果（`text / language / segments / backend`），`result.asrWarning` 为失败原因
+- `POST /api/analyze-chat` `{ raw, llm? }` → `{ ok, result }`
+  - `result`: `{ mode:'chat', source, count, speakersCount, messages[], speakers[], highlights[], overview?, llmError }`
+  - 解析失败 / 超过 200 条返回 400 与原因；`llm` 存在时自动走「精判 + 概览」，失败只记在 `llmError`，结果仍是规则版
 - `GET /api/asr-status` → `{ ok, asr: { ok, backend, model, device, error } }`
 - `POST /api/test-llm` `{ llm }` → `{ ok, model, reply }` 或 `{ ok: false, error }`
 
