@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>human-hear · 居心“可”测</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23b45309'/%3E%3Cpath d='M8 16h2M12 11v10M16 8v16M20 12v8M23 15v2' stroke='%23fffdf8' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 40 40" aria-hidden="true">
+        <rect width="40" height="40" rx="10" fill="#b45309" />
+        <path d="M9 21h2.5M14.5 14v12M20 9.5v21M25.5 15v10M31 19.5v1" stroke="#fffdf8" stroke-width="2.6" stroke-linecap="round" />
+      </svg>
+      <div>
+        <h1>human-hear</h1>
+        <p class="tagline">听一句话，也听它没说的那部分 · 居心“可”测</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="enginePill" class="pill">本地规则</span>
+      <button id="openSettings" class="btn ghost" type="button">设置</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <div class="col-main">
+      <section class="panel input-panel">
+        <div class="panel-head">
+          <h2>把 TA 的话放进来</h2>
+          <span id="charCount" class="counter">0 字</span>
+        </div>
+
+        <label id="dropZone" class="drop-zone" for="audioFile">
+          <input id="audioFile" type="file" accept="audio/*,video/mp4,video/webm,video/ogg" hidden />
+          <svg class="dz-icon" viewBox="0 0 48 48" aria-hidden="true">
+            <rect x="4" y="10" width="40" height="28" rx="14" fill="none" stroke="currentColor" stroke-width="2.2" />
+            <path d="M14 24h3M19.5 18v12M24 15v18M28.5 19v10M33 22.5v3" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+          </svg>
+          <span class="dz-title" id="dzTitle">点这里选一段语音，或把文件拖进来</span>
+          <span class="dz-sub" id="dzSub">支持 mp3 / wav / m4a / ogg / webm 等 · 3 分钟以内 · 只在本机分析，不上传</span>
+        </label>
+
+        <audio id="audioPreview" controls hidden></audio>
+
+        <div class="voice-row">
+          <button id="recordBtn" class="btn ghost" type="button">
+            <span class="rec-dot"></span><span id="recordLabel">录一段</span>
+          </button>
+          <button id="sysRecordBtn" class="btn ghost" type="button" title="录电脑正在播放的声音（Chrome / Edge）">
+            <span class="sys-dot"></span><span id="sysRecordLabel">录系统音</span>
+          </button>
+          <span class="voice-tip">「录一段」用麦克风；「录系统音」录电脑正在放的声音——弹窗里选「整个屏幕」并勾选「同时分享系统音频」。需在本机用 <code>http://127.0.0.1:5183</code>（或 https）打开</span>
+        </div>
+
+        <div class="asr-row">
+          <label class="check-row" for="asrToggle">
+            <input id="asrToggle" type="checkbox" checked />
+            <span>文字留空时，自动识别语音内容（本地 Whisper ASR）</span>
+          </label>
+          <span id="asrStatus" class="asr-status">检查 ASR 服务…</span>
+        </div>
+
+        <div class="voice-transcript">
+          <label class="field-label" for="voiceText">文字（可选）<span class="field-sub">留空时会自动 ASR 识别；也可以手动打在这里（以你写的为准），或只贴文字单独分析</span></label>
+          <textarea id="voiceText" class="voice-text" placeholder="例如：没事，你忙吧。&#10;可以只贴一句，也可以把前后几句一起贴上，判断会更准。" maxlength="3000"></textarea>
+        </div>
+
+        <div class="samples">
+          <span class="samples-label">试试文字</span>
+          <button class="chip sample" type="button" data-text="没事，你忙吧。">没事，你忙吧。</button>
+          <button class="chip sample" type="button" data-text="行吧，随便你。">行吧，随便你。</button>
+          <button class="chip sample" type="button" data-text="改天再说吧，最近有点忙。">改天再说吧</button>
+          <button class="chip sample" type="button" data-text="你可真行啊。">你可真行啊。</button>
+          <button class="chip sample" type="button" data-text="在吗？想问你个事，不知道方不方便。">在吗？想问你个事</button>
+          <button class="chip sample" type="button" data-text="呵呵，厉害了。">呵呵，厉害了。</button>
+        </div>
+
+        <div class="input-actions">
+          <button id="clearBtn" class="btn ghost" type="button">清空</button>
+          <button id="analyzeBtn" class="btn primary" type="button">
+            <span class="btn-label">听一听</span>
+            <span class="spinner" hidden></span>
+          </button>
+        </div>
+        <p class="hint" id="inputHint">有语音就听语气，只有文字就看字面之外 · 结果只是一张提示卡，不是定论</p>
+      </section>
+
+      <section id="resultSection" class="panel result-panel" hidden></section>
+    </div>
+
+    <aside class="col-side">
+      <section class="panel side-panel">
+        <div class="panel-head">
+          <h3>怎么读这张卡</h3>
+        </div>
+        <ul class="guide">
+          <li><b>结论</b>：这句话有没有可能另有所指，分为「很可能 / 可能 / 像字面」三档。</li>
+          <li><b>居心“可”测</b>：最多三条可能的潜台词，按可能性排序。</li>
+          <li><b>线索</b>：判断凭的是什么——哪个词、哪种句式、哪种标点。</li>
+          <li><b>语气</b>：放一段语音会额外测量语速、停顿、音高起伏、句尾走向和音量变化，和文字线索一起判断。</li>
+          <li><b>缓和信号</b>：波浪号、笑声、表情这类，说明对方在放软语气。</li>
+        </ul>
+      </section>
+
+      <section class="panel side-panel">
+        <div class="panel-head">
+          <h3>最近分析</h3>
+          <button id="clearHistory" class="link-btn" type="button">清空</button>
+        </div>
+        <ul id="historyList" class="history-list"></ul>
+        <p id="historyEmpty" class="empty-note">还没有记录。分析过的句子会留在这里（只存在本机浏览器里）。</p>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="foot">
+    human-hear 0.3.0 · 本地运行，文字与语音只留在本机（仅在你配置了模型接口时发给它）·
+    <span>提示仅基于文字与语气信号，脱离上下文可能误读，请以真实沟通为准。</span>
+  </footer>
+
+  <dialog id="settingsDialog" class="dialog">
+    <form method="dialog" id="settingsForm">
+      <div class="dialog-head">
+        <h2>设置</h2>
+        <button class="icon-btn" value="cancel" type="submit" aria-label="关闭">×</button>
+      </div>
+      <p class="dialog-desc">不填也能用：只用本地规则分析。填了任意 OpenAI 兼容接口后，会让模型结合规则线索做一次综合判断。</p>
+
+      <label class="field">
+        <span>接口地址（Base URL）</span>
+        <input id="setBaseUrl" type="url" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="field">
+        <span>API Key</span>
+        <input id="setApiKey" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="field">
+        <span>模型名</span>
+        <input id="setModel" type="text" placeholder="deepseek-chat" autocomplete="off" spellcheck="false" />
+      </label>
+
+      <p class="dialog-tip">常见填法：DeepSeek 用 <code>https://api.deepseek.com/v1</code> + <code>deepseek-chat</code>；通义千问用 <code>https://dashscope.aliyuncs.com/compatible-mode/v1</code> + <code>qwen-plus</code>；OpenAI 用 <code>https://api.openai.com/v1</code> + <code>gpt-4o-mini</code>。</p>
+      <p class="dialog-tip">Key 只保存在这台电脑的浏览器 localStorage 里，通过本机服务转发到上面填的接口。</p>
+
+      <div id="settingsStatus" class="settings-status" hidden></div>
+
+      <div class="dialog-actions">
+        <button id="testLLMBtn" class="btn ghost" type="button">测试连接</button>
+        <span class="spacer"></span>
+        <button id="clearLLMBtn" class="btn ghost" type="button">清空配置</button>
+        <button class="btn primary" value="save" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

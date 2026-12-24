@@ -1,0 +1,964 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  const voiceText = $('voiceText');
+  const charCount = $('charCount');
+  const analyzeBtn = $('analyzeBtn');
+  const clearBtn = $('clearBtn');
+  const resultSection = $('resultSection');
+  const enginePill = $('enginePill');
+  const historyList = $('historyList');
+  const historyEmpty = $('historyEmpty');
+
+  const dropZone = $('dropZone');
+  const audioFile = $('audioFile');
+  const audioPreview = $('audioPreview');
+  const dzTitle = $('dzTitle');
+  const dzSub = $('dzSub');
+  const recordBtn = $('recordBtn');
+  const recordLabel = $('recordLabel');
+  const sysRecordBtn = $('sysRecordBtn');
+  const sysRecordLabel = $('sysRecordLabel');
+  const asrToggle = $('asrToggle');
+  const asrStatus = $('asrStatus');
+
+  const dialog = $('settingsDialog');
+  const settingsForm = $('settingsForm');
+  const setBaseUrl = $('setBaseUrl');
+  const setApiKey = $('setApiKey');
+  const setModel = $('setModel');
+  const settingsStatus = $('settingsStatus');
+  const testLLMBtn = $('testLLMBtn');
+  const clearLLMBtn = $('clearLLMBtn');
+
+  const LLM_KEY = 'human-hear.llm';
+  const HISTORY_KEY = 'human-hear.history';
+  const HISTORY_MAX = 12;
+  const VOICE_RATE = 16000;
+  const VOICE_MAX_SEC = 180;
+
+  const LIKELIHOOD_TEXT = { high: '较可能', medium: '有可能', low: '弱可能' };
+
+  let llmConfig = loadLLM();
+  let history = loadHistory();
+  let busy = false;
+
+  // 语音状态
+  const voice = {
+    payload: '',       // base64 的 16k 单声道 Int16 PCM
+    duration: 0,
+    name: '',
+    previewUrl: '',
+    recorder: null,
+    chunks: [],
+    timer: null,
+    startedAt: 0,
+    stream: null,
+    // 系统音（getDisplayMedia）独立一套，避免和麦克风录音互相干扰
+    sysRecorder: null,
+    sysChunks: [],
+    sysTimer: null,
+    sysStartedAt: 0,
+    sysStream: null,
+  };
+
+  // ── 存取配置 ────────────────────────────────────────────────
+  function loadLLM() {
+    try {
+      const raw = localStorage.getItem(LLM_KEY);
+      if (!raw) return { baseUrl: '', apiKey: '', model: '' };
+      const obj = JSON.parse(raw);
+      return {
+        baseUrl: String(obj.baseUrl || ''),
+        apiKey: String(obj.apiKey || ''),
+        model: String(obj.model || ''),
+      };
+    } catch {
+      return { baseUrl: '', apiKey: '', model: '' };
+    }
+  }
+
+  function hasLLM() {
+    return Boolean(llmConfig.baseUrl.trim() && llmConfig.apiKey.trim() && llmConfig.model.trim());
+  }
+
+  function refreshEnginePill() {
+    if (hasLLM()) {
+      enginePill.textContent = `规则 + ${llmConfig.model.trim()}`;
+      enginePill.classList.add('on');
+    } else {
+      enginePill.textContent = '本地规则';
+      enginePill.classList.remove('on');
+    }
+  }
+
+  function loadHistory() {
+    try {
+      const raw = localStorage.getItem(HISTORY_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveHistory() {
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(0, HISTORY_MAX)));
+    } catch {}
+  }
+
+  // ── 小工具 ──────────────────────────────────────────────────
+  function escapeHtml(s) {
+    return String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function updateCount() {
+    const len = [...voiceText.value.trim()].length;
+    charCount.textContent = `${len} 字`;
+  }
+
+  function setBusy(v) {
+    busy = v;
+    analyzeBtn.disabled = v;
+    analyzeBtn.classList.toggle('loading', v);
+    analyzeBtn.querySelector('.spinner').hidden = !v;
+    analyzeBtn.querySelector('.btn-label').textContent = v ? '正在听…' : '听一听';
+  }
+
+  function timeLabel(ts) {
+    const d = new Date(ts);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  // ── 语音：解码 / 编码 / 选择 ────────────────────────────────
+  async function decodeBlobToMono16k(blob) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new Ctx();
+    let buf;
+    try {
+      const arrayBuffer = await blob.arrayBuffer();
+      buf = await new Promise((resolve, reject) => {
+        // 老式回调签名与新式 Promise 签名都兼容
+        let settled = false;
+        try {
+          const maybe = ctx.decodeAudioData(arrayBuffer, (b) => {
+            settled = true;
+            resolve(b);
+          }, (e) => {
+            if (!settled) reject(e || new Error('decode failed'));
+          });
+          if (maybe && typeof maybe.then === 'function') {
+            maybe.then((b) => { if (!settled) { settled = true; resolve(b); } }).catch((e) => { if (!settled) reject(e); });
+          }
+        } catch (e) {
+          reject(e);
+        }
+      });
+    } finally {
+      try { ctx.close && ctx.close(); } catch {}
+    }
+
+    const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const length = Math.max(1, Math.ceil(buf.duration * VOICE_RATE));
+    const offline = new Offline(1, length, VOICE_RATE);
+    const src = offline.createBufferSource();
+    src.buffer = buf;
+    src.connect(offline.destination);
+    src.start(0);
+    const rendered = await offline.startRendering();
+    return { samples: rendered.getChannelData(0), duration: buf.duration };
+  }
+
+  function encodePcm16Base64(samples) {
+    const n = samples.length;
+    const bytes = new Uint8Array(n * 2);
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < n; i++) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function resetVoice(msg = '') {
+    if (voice.previewUrl) {
+      URL.revokeObjectURL(voice.previewUrl);
+      voice.previewUrl = '';
+    }
+    voice.payload = '';
+    voice.duration = 0;
+    voice.name = '';
+    audioFile.value = '';
+    audioPreview.hidden = true;
+    audioPreview.removeAttribute('src');
+    dropZone.classList.remove('has-file', 'error', 'busy');
+    dzTitle.textContent = '点这里选一段语音，或把文件拖进来';
+    dzSub.textContent = '支持 mp3 / wav / m4a / ogg / webm 等 · 3 分钟以内 · 只在本机分析，不上传';
+    if (msg) {
+      dropZone.classList.add('error');
+      dzTitle.textContent = msg;
+    }
+  }
+
+  async function handleAudioBlob(blob, name) {
+    if (!blob || !blob.size) return;
+    dropZone.classList.remove('error');
+    dropZone.classList.add('busy');
+    dzTitle.textContent = '正在解码音频…';
+    dzSub.textContent = name || '';
+    try {
+      const { samples, duration } = await decodeBlobToMono16k(blob);
+      if (duration < 0.4) throw new Error('音频太短了（至少 0.4 秒）');
+      if (duration > VOICE_MAX_SEC) throw new Error(`音频太长了（${Math.round(duration)} 秒，先控制在 3 分钟以内）`);
+
+      voice.payload = encodePcm16Base64(samples);
+      voice.duration = duration;
+      voice.name = name || '语音';
+
+      if (voice.previewUrl) URL.revokeObjectURL(voice.previewUrl);
+      voice.previewUrl = URL.createObjectURL(blob);
+      audioPreview.src = voice.previewUrl;
+      audioPreview.hidden = false;
+
+      dropZone.classList.remove('busy');
+      dropZone.classList.add('has-file');
+      dzTitle.textContent = voice.name;
+      dzSub.textContent = `${duration.toFixed(1)} 秒 · 已就绪，点「听一听」开始分析；换一段可再点这里`;
+    } catch (err) {
+      resetVoice('这段音频没能解码');
+      dzSub.textContent = `${err.message || err} · 试试 mp3 / wav / m4a，或换一段更短的`;
+    }
+  }
+
+  // ── 语音：录音（仅 localhost / https 可用）────────────────────
+  function canRecord() {
+    return Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  }
+
+  function showRecordError(title, sub) {
+    dropZone.classList.remove('error');
+    void dropZone.offsetWidth;
+    dropZone.classList.add('error');
+    dzTitle.textContent = title;
+    dzSub.textContent = sub;
+  }
+
+  async function startRecording() {
+    // 浏览器只在"安全上下文"里给麦克风权限：https 或 http://127.0.0.1 / localhost
+    if (!window.isSecureContext) {
+      showRecordError(
+        '当前地址不是安全页面，浏览器禁止使用麦克风',
+        `现在是 ${location.origin}。请在本机用 http://127.0.0.1:5183 打开，或改用 https 地址；也可以直接上传录音文件`
+      );
+      return;
+    }
+    if (!canRecord()) {
+      showRecordError('当前浏览器不支持录音', '请换 Chrome / Edge，或直接上传录音文件');
+      return;
+    }
+    if (voice.sysRecorder && voice.sysRecorder.state !== 'inactive') stopSystemRecording();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      dropZone.classList.remove('error');
+      voice.stream = stream;
+      const chunks = [];
+      const recorder = new MediaRecorder(stream);
+      voice.recorder = recorder;
+      voice.chunks = chunks;
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size) chunks.push(e.data);
+      };
+      recorder.onstop = () => {
+        stopTracks();
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        handleAudioBlob(blob, '刚刚的录音');
+      };
+      recorder.start();
+      voice.startedAt = Date.now();
+      recordBtn.classList.add('recording');
+      recordLabel.textContent = '停止录音 0:00';
+      voice.timer = setInterval(() => {
+        const sec = Math.floor((Date.now() - voice.startedAt) / 1000);
+        recordLabel.textContent = `停止录音 ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+        // 到 3 分钟自动停
+        if (sec >= VOICE_MAX_SEC) stopRecording();
+      }, 250);
+    } catch (err) {
+      const name = (err && err.name) || '';
+      const table = {
+        NotAllowedError: [
+          '麦克风权限被拒绝',
+          '点地址栏左侧的图标把麦克风改成「允许」；若根本没有弹窗，去系统「隐私和安全性 → 麦克风」确认已允许浏览器/桌面应用访问麦克风',
+        ],
+        PermissionDeniedError: [
+          '麦克风权限被拒绝',
+          '点地址栏左侧的图标允许麦克风，或检查系统麦克风隐私设置',
+        ],
+        NotFoundError: ['没有找到麦克风设备', '检查麦克风是否接好、是否在系统声音设置里被禁用'],
+        DevicesNotFoundError: ['没有找到麦克风设备', '检查麦克风是否接好、是否在系统声音设置里被禁用'],
+        NotReadableError: ['麦克风被占用或无法读取', '关掉正在用麦克风的程序（会议、录音、语音通话软件）再试'],
+        TrackStartError: ['麦克风被占用或无法读取', '关掉正在用麦克风的程序再试'],
+        SecurityError: ['浏览器出于安全原因拒绝了麦克风', '请在本机用 http://127.0.0.1:5183 打开，或改用 https 地址'],
+        AbortError: ['麦克风启动失败', '稍后再试一次，或换一个麦克风'],
+      };
+      const hit = table[name] || ['没能打开麦克风', `${name || 'Error'}：${(err && err.message) || err}`];
+      showRecordError(hit[0], `${hit[1]}。也可以直接上传录音文件。`);
+    }
+  }
+
+  function stopTracks() {
+    if (voice.stream) {
+      voice.stream.getTracks().forEach((t) => t.stop());
+      voice.stream = null;
+    }
+  }
+
+  function stopRecording() {
+    if (voice.recorder && voice.recorder.state !== 'inactive') {
+      try { voice.recorder.stop(); } catch {}
+    }
+    clearInterval(voice.timer);
+    voice.timer = null;
+    recordBtn.classList.remove('recording');
+    recordLabel.textContent = '录一段';
+  }
+
+  // ── 语音：录系统音（getDisplayMedia 抓系统输出，仅 Chromium 桌面）──────────
+  function canSystemRecord() {
+    return Boolean(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia && window.MediaRecorder);
+  }
+
+  function stopSystemTracks() {
+    if (voice.sysStream) {
+      voice.sysStream.getTracks().forEach((t) => {
+        try { t.stop(); } catch {}
+      });
+      voice.sysStream = null;
+    }
+  }
+
+  function stopSystemRecording() {
+    if (voice.sysRecorder && voice.sysRecorder.state !== 'inactive') {
+      try { voice.sysRecorder.stop(); } catch {}
+    }
+    clearInterval(voice.sysTimer);
+    voice.sysTimer = null;
+    voice.sysStartedAt = 0;
+    sysRecordBtn.classList.remove('recording');
+    sysRecordLabel.textContent = '录系统音';
+  }
+
+  async function startSystemRecording() {
+    // 和麦克风录音一样：必须是安全页面（本机 127.0.0.1 或 https）
+    if (!window.isSecureContext) {
+      showRecordError(
+        '当前地址不是安全页面，浏览器禁止抓取系统声音',
+        `现在是 ${location.origin}。请在本机用 http://127.0.0.1:5183 打开，或改用 https 地址`
+      );
+      return;
+    }
+    if (!canSystemRecord()) {
+      showRecordError('当前浏览器不支持录制系统音', '请用桌面版 Chrome 或 Edge 打开本页；Firefox / Safari 不支持抓系统输出');
+      return;
+    }
+    if (voice.recorder && voice.recorder.state !== 'inactive') stopRecording();
+
+    try {
+      // 选「整个屏幕」并勾选「同时分享系统音频」时，这个流里会带一条 audio 轨
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      const audioTracks = stream.getAudioTracks();
+      if (!audioTracks.length) {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        showRecordError(
+          '没有拿到系统声音',
+          '弹窗里请选「整个屏幕」，并勾选「同时分享系统音频 / 共享音频」再点分享；选「窗口」一般不带声音'
+        );
+        return;
+      }
+
+      dropZone.classList.remove('error');
+      voice.sysStream = stream;
+      // 点浏览器浮条的「停止共享」时，音轨结束 → 自动收尾
+      audioTracks[0].addEventListener('ended', () => stopSystemRecording());
+
+      const chunks = [];
+      // 只把音频轨交给 MediaRecorder，视频轨保留只为维持共享会话
+      const recorder = new MediaRecorder(new MediaStream(audioTracks));
+      voice.sysRecorder = recorder;
+      voice.sysChunks = chunks;
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size) chunks.push(e.data);
+      };
+      recorder.onstop = () => {
+        stopSystemTracks();
+        if (chunks.length) {
+          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+          handleAudioBlob(blob, '系统音录音');
+        }
+      };
+      recorder.start();
+      voice.sysStartedAt = Date.now();
+      sysRecordBtn.classList.add('recording');
+      sysRecordLabel.textContent = '停止 0:00';
+      voice.sysTimer = setInterval(() => {
+        const sec = Math.floor((Date.now() - voice.sysStartedAt) / 1000);
+        sysRecordLabel.textContent = `停止 ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+        if (sec >= VOICE_MAX_SEC) stopSystemRecording();
+      }, 250);
+    } catch (err) {
+      const name = (err && err.name) || '';
+      if (name === 'NotAllowedError' || name === 'AbortError') {
+        showRecordError('没有开始录制系统音', '你取消或拒绝了共享。再点一次「录系统音」，在弹窗里选屏幕并勾选共享系统音频');
+      } else if (name === 'NotSupportedError') {
+        showRecordError('当前浏览器不支持录制系统音', '请用桌面版 Chrome / Edge 打开 http://127.0.0.1:5183');
+      } else {
+        showRecordError('没能录制系统音', `${name || 'Error'}：${(err && err.message) || err}`);
+      }
+    }
+  }
+
+  // ── 分析 ────────────────────────────────────────────────────
+  async function analyzeTextMode(textOverride) {
+    const text = String(textOverride ?? voiceText.value).trim();
+    if (!text) {
+      voiceText.focus();
+      return;
+    }
+    if (textOverride !== undefined) voiceText.value = text;
+    updateCount();
+
+    setBusy(true);
+    try {
+      const resp = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, llm: hasLLM() ? llmConfig : null }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        renderError(data.error || `请求失败（${resp.status}）`);
+        return;
+      }
+      renderResult(data.result, data.llmError || '');
+      pushHistory(data.result);
+    } catch (err) {
+      renderError(`连接本机服务失败：${err.message}。请确认 npm start 仍在运行。`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function analyzeVoiceMode() {
+    if (busy) return;
+    if (!voice.payload) {
+      dropZone.classList.remove('error');
+      void dropZone.offsetWidth;
+      dropZone.classList.add('error');
+      dzTitle.textContent = '还没有语音';
+      dzSub.textContent = '先选一段语音文件，或点下面的「录一段」';
+      return;
+    }
+    setBusy(true);
+    try {
+      const resp = await fetch('/api/analyze-voice', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audio: voice.payload,
+          text: voiceText.value.trim(),
+          asr: asrToggle.checked,
+          llm: hasLLM() ? llmConfig : null,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        renderError(data.error || `请求失败（${resp.status}）`);
+        return;
+      }
+      renderResult(data.result, data.llmError || '');
+      pushHistory(data.result);
+    } catch (err) {
+      renderError(`连接本机服务失败：${err.message}。请确认 npm start 仍在运行。`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // 有语音就走语音分析（文字作为可选转写），没有语音则只分析文字
+  function analyze(textOverride) {
+    if (textOverride !== undefined) return analyzeTextMode(textOverride);
+    if (voice.payload) return analyzeVoiceMode();
+    if (voiceText.value.trim()) return analyzeTextMode();
+    voiceText.focus();
+  }
+
+  function renderError(message) {
+    resultSection.hidden = false;
+    resultSection.innerHTML = `
+      <div class="verdict level-low">
+        <div class="verdict-dot"></div>
+        <div>
+          <div class="verdict-title">没能完成分析</div>
+          <p class="verdict-summary">${escapeHtml(message)}</p>
+        </div>
+      </div>`;
+  }
+
+  // ── 语气测量面板 ────────────────────────────────────────────
+  function renderProsodyBlock(r) {
+    const p = r.prosody;
+    if (!p) return '';
+
+    const rate = p.speechRate || {};
+    const unit = p.unit || '字';
+    const pauses = p.pauses || {};
+    const pitch = p.pitch || {};
+    const loud = p.loudness || {};
+    const tail = pitch.tailDeltaSemitones;
+    const tailWord = tail == null ? '' : tail >= 1.2 ? '上扬' : tail <= -2.5 ? '下沉' : '平稳';
+    const emph = p.emphasis || [];
+
+    const metric = (k, v, s = '') =>
+      `<div class="p-metric"><span class="k">${k}</span><span class="v">${escapeHtml(v)}</span><span class="s">${escapeHtml(s)}</span></div>`;
+
+    const metrics = [
+      metric('语速', rate.perSecSpeaking != null ? `${rate.perSecSpeaking} ${unit}/秒` : '—', rate.perSecSpeaking != null ? `发声段内 · 全段 ${rate.perSecTotal}` : '贴上文字可测语速'),
+      metric('停顿', `${pauses.count ?? 0} 次`, `共 ${pauses.totalSec ?? 0} 秒 · 占 ${Math.round((pauses.ratio ?? 0) * 100)}%`),
+      metric('中位音高', pitch.medianNote || '—', pitch.medianHz ? `${pitch.medianHz} Hz · 音域 ${pitch.rangeSemitones ?? '—'} 半音` : '未检测到清晰音高'),
+      metric('句尾走向', tail == null ? '—' : `${tail > 0 ? '+' : ''}${tail} 半音`, tail == null ? '' : `${tailWord} · 波动 ±${pitch.variabilitySemitones ?? '—'} 半音`),
+      metric('音量走势', loud.trend || '—', `动态 ${loud.rangeDb ?? '—'} dB · 平均 ${loud.meanDb ?? '—'} dB`),
+      metric('加重音', emph.length ? `${emph.length} 处` : '无', emph.length ? emph.map((e) => `第 ${e.start} 秒`).join('、') : '没有明显加重'),
+    ].join('');
+
+    return `
+      <div class="block">
+        <div class="prosody-block">
+          <h4>语气测量 <small>语速 · 停顿 · 音高 · 音量（参考 AI-hear prosody 口径）</small></h4>
+          <div class="p-metrics">${metrics}</div>
+          ${renderContourSvg(p)}
+          <div class="p-legend">
+            <span><i class="lg-pitch"></i>音高（越高越靠上）</span>
+            <span><i class="lg-db"></i>音量</span>
+            <span><i class="lg-pause"></i>停顿</span>
+          </div>
+          ${r.prosodyText ? `<details class="p-desc"><summary>测量原文（给模型看的那段描述）</summary><pre>${escapeHtml(r.prosodyText)}</pre></details>` : ''}
+        </div>
+      </div>`;
+  }
+
+  function renderContourSvg(p) {
+    const W = 600, H = 120;
+    const padL = 10, padR = 10, padT = 12, padB = 14;
+    const dur = Math.max(p.durationSec || 0.1, 0.1);
+    const contour = p.contour || [];
+    const x = (t) => padL + (Math.min(t, dur) / dur) * (W - padL - padR);
+
+    // 停顿背景
+    const pauseRects = (p.pauses?.detail || [])
+      .map((it) => {
+        const x1 = x(it.start), x2 = x(it.end);
+        return `<rect x="${x1.toFixed(1)}" y="${padT}" width="${Math.max(1, x2 - x1).toFixed(1)}" height="${H - padT - padB}" fill="#ece3d2" opacity="0.75" />`;
+      })
+      .join('');
+
+    // 音量柱（-60..0 dB 映射到底部高度）
+    const dbBars = contour
+      .map((c) => {
+        const h = Math.max(1, Math.min(1, ((c.db ?? -60) + 60) / 60)) * (H - padT - padB) * 0.55;
+        const xc = x(c.t);
+        return `<rect x="${(xc - 1.5).toFixed(1)}" y="${(H - padB - h).toFixed(1)}" width="3" height="${h.toFixed(1)}" fill="#9bb08a" opacity="0.38" rx="1" />`;
+      })
+      .join('');
+
+    // 音高折线
+    const midis = contour.filter((c) => c.midi != null).map((c) => c.midi);
+    let pitchPath = '';
+    if (midis.length >= 2) {
+      const lo = Math.min(...midis) - 1;
+      const hi = Math.max(...midis) + 1;
+      const y = (m) => H - padB - ((m - lo) / Math.max(hi - lo, 1)) * (H - padT - padB);
+      let d = '';
+      let open = false;
+      for (const c of contour) {
+        if (c.midi == null) { open = false; continue; }
+        d += `${open ? 'L' : 'M'}${x(c.t).toFixed(1)},${y(c.midi).toFixed(1)} `;
+        open = true;
+      }
+      pitchPath = `<path d="${d}" fill="none" stroke="#b45309" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" />`;
+    }
+
+    return `<svg class="p-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="音高与音量走势图">
+      ${pauseRects}${dbBars}${pitchPath}
+    </svg>`;
+  }
+
+  function renderResult(r, llmError) {
+    resultSection.hidden = false;
+
+    const isLLM = r.source === 'rules+llm';
+    const isVoice = r.mode === 'voice';
+    const likelihoodBadge = (lv) =>
+      `<span class="likelihood ${lv}">${LIKELIHOOD_TEXT[lv] || '有可能'}</span>`;
+
+    const subtextsHtml = r.subtexts.length
+      ? `<ul class="subtext-list">${r.subtexts
+          .map(
+            (s) => `
+          <li>
+            ${likelihoodBadge(s.likelihood)}
+            <div>
+              <p class="meaning">${escapeHtml(s.meaning)}</p>
+              ${s.why ? `<p class="why">依据：${escapeHtml(s.why)}</p>` : ''}
+            </div>
+          </li>`
+          )
+          .join('')}</ul>`
+      : `<p class="empty-note">没测出什么特别的心思，听起来就是字面意思。</p>`;
+
+    const cuesHtml = r.cues.length
+      ? `<div class="cue-list">${r.cues
+          .map(
+            (c) => `
+          <div class="cue">
+            <span class="cue-group">${escapeHtml(c.group)}</span>
+            <div class="cue-main">
+              <span class="cue-label">${escapeHtml(c.label)}</span>
+              ${c.matched
+                .map((m) => `<code class="cue-hit">${escapeHtml(m)}</code>`)
+                .join('')}
+            </div>
+            <p class="cue-note">${escapeHtml(c.note)}</p>
+          </div>`
+          )
+          .join('')}</div>`
+      : `<p class="empty-note">没有命中规则库里的典型信号。</p>`;
+
+    const softenersHtml = r.softeners.length
+      ? `<div class="block"><h4>缓和信号</h4><div class="softeners">
+          ${r.softeners
+            .map((s) => `<span class="softener">${escapeHtml(s.label)}</span>`)
+            .join('')}
+          <p class="softeners-note">${escapeHtml(r.softeners.map((s) => s.note).join(' '))}</p>
+        </div></div>`
+      : '';
+
+    const notices = [];
+    if (isVoice && r.asrWarning) {
+      notices.push(`<div class="notice warn">语音识别（ASR）：${escapeHtml(r.asrWarning)}</div>`);
+    }
+    if (llmError) {
+      notices.push(
+        `<div class="notice warn">LLM 增强失败，已退回本地规则结果：${escapeHtml(llmError)}</div>`
+      );
+    }
+    if (isLLM && r.llmNote) {
+      notices.push(`<div class="notice warn">${escapeHtml(r.llmNote)}</div>`);
+    }
+
+    const asrBlock =
+      isVoice && r.asr && r.asr.text
+        ? `<div class="block">
+            <h4>语音识别<small>${escapeHtml(r.asr.backend || 'ASR')}${r.asr.language ? ` · ${escapeHtml(r.asr.language)}` : ''} · 自动转写</small></h4>
+            <p class="asr-text">${escapeHtml(r.asr.text)}</p>
+            <p class="asr-note">识别可能有错字；不对的话，可以直接改在上面的文字框里再听一次（手填文字优先）。</p>
+          </div>`
+        : '';
+
+    resultSection.innerHTML = `
+      <div class="verdict level-${escapeHtml(r.level)}">
+        <div class="verdict-dot"></div>
+        <div>
+          <div class="verdict-title">
+            ${escapeHtml(r.verdictText)}
+            <span class="score-tag">信号分 ${escapeHtml(r.score)}</span>
+          </div>
+          <p class="verdict-summary">${escapeHtml(r.summary)}</p>
+        </div>
+      </div>
+
+      <div class="result-body">
+        ${notices.join('')}
+
+        <div class="grid2">
+          <div class="block">
+            <h4>字面意思</h4>
+            <p class="literal-box">${escapeHtml(r.literal || r.text || '（未提供转写文字）')}</p>
+          </div>
+          <div class="block">
+            <h4>居心“可”测</h4>
+            ${subtextsHtml}
+          </div>
+        </div>
+
+        ${asrBlock}
+        ${isVoice ? renderProsodyBlock(r) : ''}
+
+        <div class="block">
+          <h4>判断线索</h4>
+          ${cuesHtml}
+        </div>
+
+        ${softenersHtml}
+
+        ${
+          r.reply
+            ? `<div class="reply-card">
+                <h4>可以这样回</h4>
+                <p>${escapeHtml(r.reply)}</p>
+              </div>`
+            : ''
+        }
+
+        <div class="result-foot">
+          <span class="source-badge ${isLLM ? 'llm' : ''}">${isLLM ? '本地规则 + LLM 综合' : isVoice ? '本地规则（文字 + 语气）' : '本地规则'}</span>
+          <span class="tip">${escapeHtml(r.tip || '')}</span>
+          <button id="copyBtn" class="link-btn" type="button">复制结果</button>
+        </div>
+      </div>`;
+
+    const copyBtn = $('copyBtn');
+    if (copyBtn) copyBtn.addEventListener('click', () => copyResult(copyBtn));
+  }
+
+  async function copyResult(btn) {
+    const text = resultSection.innerText.trim();
+    try {
+      await navigator.clipboard.writeText(text);
+      btn.textContent = '已复制';
+      setTimeout(() => (btn.textContent = '复制结果'), 1500);
+    } catch {
+      btn.textContent = '复制失败';
+      setTimeout(() => (btn.textContent = '复制结果'), 1500);
+    }
+  }
+
+  // ── 历史 ────────────────────────────────────────────────────
+  function pushHistory(r) {
+    const isVoice = r.mode === 'voice';
+    const item = {
+      text: r.text || (isVoice ? '（语音）' : ''),
+      ts: Date.now(),
+      level: r.level,
+      verdictText: r.verdictText,
+      mode: isVoice ? 'voice' : 'text',
+    };
+    history = history.filter((h) => !(h.text === item.text && h.mode === item.mode));
+    history.unshift(item);
+    history = history.slice(0, HISTORY_MAX);
+    saveHistory();
+    renderHistory();
+  }
+
+  const LEVEL_DOT = { high: 'high', medium: 'medium', low: 'low' };
+
+  function renderHistory() {
+    if (!history.length) {
+      historyList.innerHTML = '';
+      historyEmpty.hidden = false;
+      return;
+    }
+    historyEmpty.hidden = true;
+    historyList.innerHTML = history
+      .map(
+        (h, i) => `
+      <li>
+        <button class="history-item" type="button" data-index="${i}" title="${escapeHtml(h.text)}">
+          <span class="h-text">${escapeHtml(h.text)}</span>
+          <span class="h-meta">
+            <span class="h-dot ${LEVEL_DOT[h.level] || 'low'}"></span>
+            ${h.mode === 'voice' ? '语音 · ' : ''}${escapeHtml(h.verdictText || '')} · ${escapeHtml(timeLabel(h.ts))}
+          </span>
+        </button>
+      </li>`
+      )
+      .join('');
+  }
+
+  // ── 设置 ────────────────────────────────────────────────────
+  function openSettings() {
+    setBaseUrl.value = llmConfig.baseUrl;
+    setApiKey.value = llmConfig.apiKey;
+    setModel.value = llmConfig.model;
+    settingsStatus.hidden = true;
+    dialog.showModal();
+  }
+
+  function showSettingsStatus(kind, message) {
+    settingsStatus.hidden = false;
+    settingsStatus.className = `settings-status ${kind}`;
+    settingsStatus.textContent = message;
+  }
+
+  function readFormLLM() {
+    return {
+      baseUrl: setBaseUrl.value.trim(),
+      apiKey: setApiKey.value.trim(),
+      model: setModel.value.trim(),
+    };
+  }
+
+  settingsForm.addEventListener('submit', (e) => {
+    const submitter = e.submitter;
+    if (submitter && submitter.value === 'cancel') return;
+    e.preventDefault();
+    llmConfig = readFormLLM();
+    try {
+      localStorage.setItem(LLM_KEY, JSON.stringify(llmConfig));
+    } catch {}
+    refreshEnginePill();
+    dialog.close();
+  });
+
+  testLLMBtn.addEventListener('click', async () => {
+    const cfg = readFormLLM();
+    if (!cfg.baseUrl || !cfg.apiKey || !cfg.model) {
+      showSettingsStatus('err', '请先把接口地址、API Key、模型名三项填完整。');
+      return;
+    }
+    testLLMBtn.disabled = true;
+    testLLMBtn.textContent = '测试中…';
+    try {
+      const resp = await fetch('/api/test-llm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ llm: cfg }),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        showSettingsStatus('ok', `连接成功：${data.model} 正常响应（${data.reply || '正常'}）。保存后生效。`);
+      } else {
+        showSettingsStatus('err', `连接失败：${data.error}`);
+      }
+    } catch (err) {
+      showSettingsStatus('err', `请求本机服务失败：${err.message}`);
+    } finally {
+      testLLMBtn.disabled = false;
+      testLLMBtn.textContent = '测试连接';
+    }
+  });
+
+  clearLLMBtn.addEventListener('click', () => {
+    setBaseUrl.value = '';
+    setApiKey.value = '';
+    setModel.value = '';
+    showSettingsStatus('ok', '已清空表单。点「保存」后恢复为纯本地规则模式。');
+  });
+
+  // ── 事件绑定 ────────────────────────────────────────────────
+  analyzeBtn.addEventListener('click', () => analyze());
+
+  clearBtn.addEventListener('click', () => {
+    if (voice.recorder && voice.recorder.state !== 'inactive') stopRecording();
+    if (voice.sysRecorder && voice.sysRecorder.state !== 'inactive') stopSystemRecording();
+    resetVoice();
+    voiceText.value = '';
+    updateCount();
+    voiceText.focus();
+  });
+
+  voiceText.addEventListener('input', updateCount);
+  voiceText.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (voice.payload) analyzeVoiceMode();
+      else analyzeTextMode();
+    }
+  });
+
+  // 点示例：只看文字，先把已选的语音清掉，避免误用
+  document.querySelectorAll('.sample').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (voice.payload) resetVoice();
+      analyzeTextMode(btn.dataset.text);
+    });
+  });
+
+  // 语音：文件选择 / 拖拽 / 录音
+  audioFile.addEventListener('change', () => {
+    const file = audioFile.files && audioFile.files[0];
+    if (file) handleAudioBlob(file, file.name);
+  });
+
+  ['dragenter', 'dragover'].forEach((evt) => {
+    dropZone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      dropZone.classList.add('dragover');
+    });
+  });
+  ['dragleave', 'drop'].forEach((evt) => {
+    dropZone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      dropZone.classList.remove('dragover');
+    });
+  });
+  dropZone.addEventListener('drop', (e) => {
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) handleAudioBlob(file, file.name);
+  });
+
+  recordBtn.addEventListener('click', () => {
+    if (voice.recorder && voice.recorder.state !== 'inactive') stopRecording();
+    else startRecording();
+  });
+
+  sysRecordBtn.addEventListener('click', () => {
+    if (voice.sysRecorder && voice.sysRecorder.state !== 'inactive') stopSystemRecording();
+    else startSystemRecording();
+  });
+
+  historyList.addEventListener('click', (e) => {
+    const btn = e.target.closest('.history-item');
+    if (!btn) return;
+    const item = history[Number(btn.dataset.index)];
+    if (!item) return;
+    if (item.mode === 'voice') return; // 语音记录不保存音频，无法回放
+    analyzeTextMode(item.text);
+  });
+
+  $('clearHistory').addEventListener('click', () => {
+    history = [];
+    saveHistory();
+    renderHistory();
+  });
+
+  $('openSettings').addEventListener('click', openSettings);
+  dialog.addEventListener('click', (e) => {
+    if (e.target === dialog) dialog.close();
+  });
+
+  // ── ASR 服务状态 ─────────────────────────────────────────────
+  async function refreshAsrStatus() {
+    try {
+      const resp = await fetch('/api/asr-status');
+      const data = await resp.json();
+      const a = data.asr || {};
+      if (a.ok) {
+        asrStatus.textContent = `ASR 已就绪 · ${a.backend || 'whisper'}${a.model ? ` · ${a.model}` : ''}`;
+        asrStatus.className = 'asr-status ok';
+      } else {
+        asrStatus.textContent = `ASR 未就绪（${a.error || '未检测到服务'}）：文字留空时只分析语气`;
+        asrStatus.className = 'asr-status err';
+      }
+    } catch {
+      asrStatus.textContent = '';
+    }
+  }
+
+  // ── 启动 ────────────────────────────────────────────────────
+  refreshEnginePill();
+  refreshAsrStatus();
+  renderHistory();
+  updateCount();
+})();
