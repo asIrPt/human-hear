@@ -147,7 +147,9 @@ async function handleAnalyzeVoice(req, res) {
   const wantAsr = body.asr !== false;
   if (!text && wantAsr) {
     try {
-      const r = await transcribePcm(pcmBuf, { sampleRate: TARGET_RATE });
+      // 超时跟音频时长走：90 秒起步，每秒音频再加 3 秒（最长 10 分钟），避免长一点的语音还没转完就先超时
+      const asrTimeoutMs = Math.min(600000, Math.round(90000 + duration * 3000));
+      const r = await transcribePcm(pcmBuf, { sampleRate: TARGET_RATE, timeoutMs: asrTimeoutMs });
       asr = r;
       if (r.text) text = r.text.slice(0, 3000);
       else asrWarning = '没有识别出清晰的语音内容（可能是环境音、纯音乐，或说话太轻、太吵）。';
@@ -205,11 +207,36 @@ async function handleTestLLM(req, res) {
   }
 }
 
+// 只接受同源页面或本机脚本发来的 API 请求：带了 Origin 头就必须与 Host 同主机名。
+// 挡住「恶意网页在浏览器里偷偷 POST 127.0.0.1」和 DNS rebinding；curl 等不带 Origin 的本地脚本不受影响。
+function isSameOriginRequest(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const originHost = new URL(origin).hostname.toLowerCase();
+    const reqHost = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
+    return originHost === reqHost;
+  } catch {
+    return false; // Origin: null 等
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
   const pathname = url.pathname;
 
   try {
+    if (pathname.startsWith('/api/')) {
+      if (!isSameOriginRequest(req)) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden: cross-origin request' });
+        return;
+      }
+      // 拒绝 text/plain 这类"简单请求"：跨站页面无法靠它绕过预检来盲打本机接口
+      if (req.method === 'POST' && !/^application\/json\b/i.test(String(req.headers['content-type'] || ''))) {
+        sendJson(res, 415, { ok: false, error: 'Content-Type 必须是 application/json' });
+        return;
+      }
+    }
     if (req.method === 'GET' && pathname === '/api/health') {
       sendJson(res, 200, { ok: true, name: 'human-hear', version: '0.3.0' });
       return;

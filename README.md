@@ -117,7 +117,8 @@ human-hear/
 语气阈值和信号在 `lib/prosody.mjs`：顶部常量区（`PAUSE_BELOW_DB`、`MIN_CLARITY`、`TAIL_WINDOW_SEC`、`EMPHASIS_SEMITONES`、`EMPHASIS_DB` 等）与 `prosodyToCues()`。
 
 评分：命中信号权重之和 + 信号种类叠加加成（每多一类 +0.5）。
-≥ 4.6 为「很可能」，≥ 2.0 为「可能」，其余为「像字面意思」。
+≥ 4.6 为「很可能」，≥ 2.5 为「可能」，其余为「像字面意思」。
+（「好。」「嗯嗯」这类单字短回复和单独的句号只算弱信号，不会因此升到「可能」。）
 
 ## API
 
@@ -128,3 +129,9 @@ human-hear/
   - `result.asr` 为识别结果（`text / language / segments / backend`），`result.asrWarning` 为失败原因
 - `GET /api/asr-status` → `{ ok, asr: { ok, backend, model, device, error } }`
 - `POST /api/test-llm` `{ llm }` → `{ ok, model, reply }` 或 `{ ok: false, error }`
+
+## 安全边界
+
+- 服务只监听 `127.0.0.1`，**不要直接暴露到公网**，也不要用反代把它挂到公网。
+- `/api/*` 会校验请求的 `Origin` 与 `Host` 是否同主机名，别的网站无法在浏览器里跨站调用它（curl 等不带 Origin 的本地脚本不受影响）。
+- `llm.baseUrl` 是使用者自己填的，服务端会向它发请求——这等于一个受控的对外请求口，只适合在本机/可信环境自用。

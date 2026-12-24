@@ -43,6 +43,9 @@
   let history = loadHistory();
   let busy = false;
 
+  // 语音代次：清空/换文件时 +1；还在解码或刚停下的旧录音发现代次变了就丢弃，不再弹回输入框
+  let voiceEpoch = 0;
+
   // 语音状态
   const voice = {
     payload: '',       // base64 的 16k 单声道 Int16 PCM
@@ -193,6 +196,7 @@
   }
 
   function resetVoice(msg = '') {
+    voiceEpoch += 1;
     if (voice.previewUrl) {
       URL.revokeObjectURL(voice.previewUrl);
       voice.previewUrl = '';
@@ -214,12 +218,19 @@
 
   async function handleAudioBlob(blob, name) {
     if (!blob || !blob.size) return;
+    // 录音途中选了别的文件/重新上传：先把还在录的停掉，并让它的 onstop 回调作废
+    if (voice.recorder && voice.recorder.state !== 'inactive') stopRecording();
+    if (voice.sysRecorder && voice.sysRecorder.state !== 'inactive') stopSystemRecording();
+    voiceEpoch += 1;
+    const epoch = voiceEpoch;
     dropZone.classList.remove('error');
     dropZone.classList.add('busy');
     dzTitle.textContent = '正在解码音频…';
     dzSub.textContent = name || '';
     try {
       const { samples, duration } = await decodeBlobToMono16k(blob);
+      // 解码期间被清空（或换了别的音频）：丢弃这次结果
+      if (epoch !== voiceEpoch) return;
       if (duration < 0.4) throw new Error('音频太短了（至少 0.4 秒）');
       if (duration > VOICE_MAX_SEC) throw new Error(`音频太长了（${Math.round(duration)} 秒，先控制在 3 分钟以内）`);
 
@@ -237,6 +248,7 @@
       dzTitle.textContent = voice.name;
       dzSub.textContent = `${duration.toFixed(1)} 秒 · 已就绪，点「听一听」开始分析；换一段可再点这里`;
     } catch (err) {
+      if (epoch !== voiceEpoch) return;
       resetVoice('这段音频没能解码');
       dzSub.textContent = `${err.message || err} · 试试 mp3 / wav / m4a，或换一段更短的`;
     }
@@ -274,6 +286,7 @@
       dropZone.classList.remove('error');
       voice.stream = stream;
       const chunks = [];
+      const epoch = voiceEpoch;
       const recorder = new MediaRecorder(stream);
       voice.recorder = recorder;
       voice.chunks = chunks;
@@ -282,6 +295,8 @@
       };
       recorder.onstop = () => {
         stopTracks();
+        // 录音途中点了「清空」：resetVoice 已经让代次 +1，这段回放丢弃
+        if (epoch !== voiceEpoch) return;
         const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
         handleAudioBlob(blob, '刚刚的录音');
       };
@@ -394,6 +409,7 @@
       audioTracks[0].addEventListener('ended', () => stopSystemRecording());
 
       const chunks = [];
+      const epoch = voiceEpoch;
       // 只把音频轨交给 MediaRecorder，视频轨保留只为维持共享会话
       const recorder = new MediaRecorder(new MediaStream(audioTracks));
       voice.sysRecorder = recorder;
@@ -403,6 +419,8 @@
       };
       recorder.onstop = () => {
         stopSystemTracks();
+        // 同麦克风录音：被清空后停下来的这段不再写回输入框
+        if (epoch !== voiceEpoch) return;
         if (chunks.length) {
           const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
           handleAudioBlob(blob, '系统音录音');
@@ -682,7 +700,7 @@
         <div>
           <div class="verdict-title">
             ${escapeHtml(r.verdictText)}
-            <span class="score-tag">信号分 ${escapeHtml(r.score)}</span>
+            <span class="score-tag">${isLLM ? '规则信号分' : '信号分'} ${escapeHtml(r.score)}</span>
           </div>
           <p class="verdict-summary">${escapeHtml(r.summary)}</p>
         </div>
@@ -809,9 +827,8 @@
     };
   }
 
+  // 回车提交（隐式提交）与点「保存」走同一条路：都保存再关闭
   settingsForm.addEventListener('submit', (e) => {
-    const submitter = e.submitter;
-    if (submitter && submitter.value === 'cancel') return;
     e.preventDefault();
     llmConfig = readFormLLM();
     try {
@@ -820,6 +837,8 @@
     refreshEnginePill();
     dialog.close();
   });
+
+  $('closeSettings').addEventListener('click', () => dialog.close());
 
   testLLMBtn.addEventListener('click', async () => {
     const cfg = readFormLLM();
