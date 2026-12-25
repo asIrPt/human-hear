@@ -6,14 +6,25 @@
 
 ## 运行
 
-需要 Node.js 18+（零依赖，无需 npm install）：
+需要 Node.js 18+。`node_modules` 只用于浏览器端离线 ASR（`@huggingface/transformers` + onnxruntime-web 的 wasm 文件）；不装它页面也能跑，只是浏览器内 ASR 不可用。
 
 ```bash
 cd human-hear
+npm install      # 只为浏览器内 Whisper 提供 /vendor 静态文件；跳过也能跑规则/语气/聊天
 npm start        # 等价于 node server.mjs
 ```
 
 浏览器打开 <http://127.0.0.1:5183>。换端口：`PORT=6000 npm start`。
+
+## 架构：分析在浏览器里跑，服务只是可选的“壳”（0.5.0 起）
+
+- 文字规则、语气测量、聊天记录分析、LLM 编排都在 `lib/` 下的纯 ESM 模块里（`rules / prosody / chat / llm / pipeline`），**页面直接 import 这些模块在浏览器执行**（`public/app.js` 是 ES module，`server.mjs` 暴露 `/lib/*.mjs`）。服务端 `/api/analyze*` 只是同一套 `pipeline.mjs` 的薄封装，留给脚本和旧接口。
+- **ASR 两种引擎，自动选择**：
+  1. 页面挂在 Node 服务下且本机 AI-hear 的 8790 在跑 → 走 `POST /api/asr`（faster-whisper large-v3-turbo，快且准）。
+  2. 其余情况（纯静态托管、手机 WebView、或 8790 没起）→ **浏览器内 WASM Whisper**（transformers.js + onnxruntime-web，模型 `onnx-community/whisper-base` 的 q8 量化版，首次下载约 76MB（encoder 23MB + decoder_merged 53MB），之后走缓存；单线程 WASM，实测 1.6 秒中文语音约 5 秒出结果）。`public/asr-worker.mjs` 跑在模块 Worker 里，不卡页面；输出会过滤 Whisper 在静音/噪声上的固定套话和复读。
+  - 模型文件经 `GET /api/hf/<repo>/<path>` 同源代理（Node 去 `hf-mirror.com` 取并缓存到 `data/models/`，只放行 `onnx-community|Xenova` 的 `whisper-tiny|base|small` 仓库）。原因：浏览器直连 hf-mirror 拉权重时，文件会 302 到 `cas-bridge.xethub.hf.co`，那一步不带 CORS 头会 `Failed to fetch`。纯静态部署没有这个代理时，worker 会自动退回直连 hf-mirror（能否成功取决于网络环境）。
+- **LLM**：页面能访问 `/api/health` 时自动把模型调用改走本机 `POST /api/llm-chat` 代理（绕开浏览器 CORS）；纯静态/无服务时直连模型接口（对方必须允许跨域，否则卡片会提示原因并退回规则结果）。
+- 于是：**没有 Node 也能用**——把 `public/` 和 `lib/` 一起静态托管（或以后塞进手机 WebView），规则、语气、聊天记录、浏览器 ASR 全都照常；只有想用本机 8790 ASR 或绕过 CORS 时才需要 `node server.mjs`。
 
 ## 输入
 
@@ -91,16 +102,20 @@ API Key 只保存在当前浏览器的 localStorage，经本机服务转发到�
 ```
 human-hear/
 ├─ server.mjs            # 零依赖 HTTP 服务 + 静态托管（默认 127.0.0.1:5183）
-├─ lib/
+├─ lib/                   # 纯 ESM，浏览器与 Node 共用（页面通过 /lib/*.mjs 直接 import）
 │  ├─ rules.mjs          # 文字规则引擎 + 统一评分/卡片组装 composeResult
 │  ├─ prosody.mjs        # 语气分析：逐帧测量、prosody 统计、语气 → 提示信号
-│  ├─ asr.mjs            # 本地 ASR 客户端：PCM → WAV → AI-hear ASR 服务转写
 │  ├─ chat.mjs           # 聊天记录：解析、逐条规则 + 上下文修正、说话人聚合、关键片段
-│  └─ llm.mjs            # LLM 增强层：单句 prompt、聊天概览 prompt、OpenAI 兼容调用、结果合并
+│  ├─ llm.mjs            # LLM 层：单句 prompt、聊天概览 prompt、chatCompletion（可换传输层）、结果合并
+│  ├─ pipeline.mjs       # 共享编排：单句 / 语气 / 聊天 + LLM 合并（服务端与浏览器都调它）
+│  └─ asr.mjs            # Node 用：本机 ASR 客户端（PCM → WAV → 8790）
 ├─ public/
 │  ├─ index.html
 │  ├─ style.css
-│  └─ app.js             # 文字/语音切换、语音解码与录音、结果渲染
+│  ├─ app.js             # ES module：输入、语音解码与录音、结果渲染；直接调 lib/pipeline.mjs
+│  ├─ asr-browser.mjs    # 浏览器端 ASR 主线程封装
+│  └─ asr-worker.mjs     # 模块 Worker：transformers.js + onnxruntime-web(wasm) 跑 Whisper
+├─ node_modules/         # 只用于 /vendor 静态提供 transformers.js 与 ort wasm（不进 git）
 └─ package.json
 ```
 
@@ -136,7 +151,11 @@ human-hear/
 - `POST /api/analyze-chat` `{ raw, llm? }` → `{ ok, result }`
   - `result`: `{ mode:'chat', source, count, speakersCount, messages[], speakers[], highlights[], overview?, llmError }`
   - 解析失败 / 超过 200 条返回 400 与原因；`llm` 存在时自动走「精判 + 概览」，失败只记在 `llmError`，结果仍是规则版
+- `POST /api/asr` `{ audio: base64(Int16LE mono 16k) }` → `{ ok, asr: { text, language, segments, backend } }` 或 `{ ok:false, error }`（本机 8790 的薄代理，页面优先用它，失败退回浏览器本地 Whisper）
+- `POST /api/llm-chat` `{ llm, system, user, temperature?, timeoutMs?, maxTokens? }` → `{ ok, content }` 或 `{ ok:false, error }`（本机 LLM 代理，绕开浏览器 CORS）
 - `GET /api/asr-status` → `{ ok, asr: { ok, backend, model, device, error } }`
+- `GET /api/hf/<repo>/<path>` → 浏览器内 Whisper 的模型文件代理（只放行 `onnx-community|Xenova` 的 `whisper-tiny|base|small`，缓存到 `data/models/`）
+- 静态：`GET /lib/<name>.mjs`（分析内核）、`GET /vendor/transformers/*`、`GET /vendor/ort/*`（来自 node_modules，供浏览器内 Whisper 使用）
 - `POST /api/test-llm` `{ llm }` → `{ ok, model, reply }` 或 `{ ok: false, error }`
 
 ## 安全边界

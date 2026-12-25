@@ -1,17 +1,28 @@
 import http from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, stat, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { analyzeText, composeResult } from './lib/rules.mjs';
-import { analyzeWithLLM, mergeResults, testLLM, chatOverview } from './lib/llm.mjs';
-import { TARGET_RATE, extractFrames, pcm16ToFloat, buildProsody, prosodyToCues } from './lib/prosody.mjs';
+import { pcm16ToFloat } from './lib/prosody.mjs';
 import { transcribePcm, asrStatus } from './lib/asr.mjs';
-import { parseChat, analyzeChat, summarizeChat, MAX_CHAT_MESSAGES } from './lib/chat.mjs';
+import { chatCompletion, testLLM } from './lib/llm.mjs';
+import {
+  analyzeTextFull,
+  analyzeVoiceSamples,
+  finalizeVoiceResult,
+  analyzeChatFull,
+  parseChat,
+  MAX_CHAT_MESSAGES,
+  TARGET_RATE,
+} from './lib/pipeline.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const LIB_DIR = path.join(__dirname, 'lib');
+const NODE_MODULES_DIR = path.join(__dirname, 'node_modules');
+const MODEL_CACHE_DIR = path.join(__dirname, 'data', 'models');
 const PORT = Number(process.env.PORT) || 5183;
 const HOST = process.env.HOST || '127.0.0.1';
+const VERSION = '0.5.0';
 const MAX_BODY = 256 * 1024;
 // 语音：16k 单声道 Int16，3 分钟约 5.8MB，base64 后约 7.7MB
 const MAX_VOICE_BODY = 14 * 1024 * 1024;
@@ -24,6 +35,7 @@ const MIME = {
   '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
@@ -60,20 +72,34 @@ function readBody(req, maxBytes = MAX_BODY) {
   });
 }
 
-async function serveStatic(req, res, pathname) {
-  let rel = decodeURIComponent(pathname);
-  if (rel === '/' || rel === '') rel = '/index.html';
-  const filePath = path.normalize(path.join(PUBLIC_DIR, rel));
-  if (!filePath.startsWith(PUBLIC_DIR)) {
+// ── 静态文件 ────────────────────────────────────────────────────────────
+// 允许的扩展名集合用 null 表示不限制
+async function serveFrom(baseDir, res, relPath, allowedExt) {
+  let rel = relPath;
+  try {
+    rel = decodeURIComponent(relPath);
+  } catch {
+    res.writeHead(400);
+    res.end('Bad Request');
+    return;
+  }
+  const filePath = path.normalize(path.join(baseDir, rel));
+  if (!filePath.startsWith(baseDir)) {
     res.writeHead(403);
     res.end('Forbidden');
+    return;
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  if (allowedExt && !allowedExt.has(ext)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 Not Found');
     return;
   }
   try {
     const info = await stat(filePath);
     if (!info.isFile()) throw new Error('not a file');
     const data = await readFile(filePath);
-    const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+    const type = MIME[ext] || 'application/octet-stream';
     res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
     res.end(data);
   } catch {
@@ -81,6 +107,8 @@ async function serveStatic(req, res, pathname) {
     res.end('404 Not Found');
   }
 }
+
+// ── 分析接口（pipeline.mjs 的薄封装；浏览器页面已直接跑同一套 pipeline）──
 
 async function handleAnalyze(req, res) {
   const body = await readBody(req);
@@ -93,24 +121,9 @@ async function handleAnalyze(req, res) {
     sendJson(res, 400, { ok: false, error: '文字太长了，先控制在 3000 字以内' });
     return;
   }
-
-  const rules = analyzeText(text);
   const cfg = body.llm && typeof body.llm === 'object' ? body.llm : null;
-  const useLLM = Boolean(cfg && cfg.apiKey && cfg.baseUrl && cfg.model);
-
-  if (!useLLM) {
-    sendJson(res, 200, { ok: true, result: rules, llmError: '' });
-    return;
-  }
-
-  try {
-    const llm = await analyzeWithLLM(text, rules, cfg);
-    const merged = mergeResults(rules, llm);
-    sendJson(res, 200, { ok: true, result: merged, llmError: '' });
-  } catch (err) {
-    // LLM 失败不影响本地规则结果，附带失败原因
-    sendJson(res, 200, { ok: true, result: rules, llmError: err.message || String(err) });
-  }
+  const out = await analyzeTextFull(text, cfg);
+  sendJson(res, 200, { ok: true, result: out.result, llmError: out.llmError });
 }
 
 async function handleAnalyzeVoice(req, res) {
@@ -143,14 +156,14 @@ async function handleAnalyzeVoice(req, res) {
     return;
   }
 
-  // 文字优先用用户手填的；留空且开着 ASR 时，自动调用本地 ASR 转写
+  // 文字优先用用户手填的；留空且开着 ASR 时，自动调用本地 AI-hear 的 ASR 服务转写
   let text = String(body.text ?? '').trim().slice(0, 3000);
   let asr = null;
   let asrWarning = '';
   const wantAsr = body.asr !== false;
   if (!text && wantAsr) {
     try {
-      // 超时跟音频时长走：90 秒起步，每秒音频再加 3 秒（最长 10 分钟），避免长一点的语音还没转完就先超时
+      // 超时跟音频时长走：90 秒起步，每秒音频再加 3 秒（最长 10 分钟）
       const asrTimeoutMs = Math.min(600000, Math.round(90000 + duration * 3000));
       const r = await transcribePcm(pcmBuf, { sampleRate: TARGET_RATE, timeoutMs: asrTimeoutMs });
       asr = r;
@@ -161,42 +174,13 @@ async function handleAnalyzeVoice(req, res) {
     }
   }
 
-  const analysis = extractFrames(samples, TARGET_RATE);
-  const { text: prosodyDesc, prosody } = buildProsody(analysis, { text });
-  const toneCues = prosodyToCues(prosody);
-  const textResult = text ? analyzeText(text) : null;
-
-  const result = composeResult({
-    text,
-    cues: [...(textResult ? textResult.cues : []), ...toneCues],
-    softeners: textResult ? textResult.softeners : [],
-    prosody,
-  });
-  result.prosodyText = prosodyDesc;
+  const result = analyzeVoiceSamples(samples, { text });
   result.asr = asr;
   result.asrWarning = asrWarning;
 
-  if (!prosody.hasVoice) {
-    result.level = 'low';
-    result.verdictText = '未检测到清晰语音';
-    result.summary = '没有检测到清晰的说话声（可能是环境音、纯音乐，或录音音量太低）。';
-    result.subtexts = [];
-    result.reply = '';
-  }
-
   const cfg = body.llm && typeof body.llm === 'object' ? body.llm : null;
-  const useLLM = Boolean(cfg && cfg.apiKey && cfg.baseUrl && cfg.model);
-  if (!useLLM) {
-    sendJson(res, 200, { ok: true, result, llmError: '' });
-    return;
-  }
-
-  try {
-    const llm = await analyzeWithLLM(text, result, cfg);
-    sendJson(res, 200, { ok: true, result: mergeResults(result, llm), llmError: '' });
-  } catch (err) {
-    sendJson(res, 200, { ok: true, result, llmError: err.message || String(err) });
-  }
+  const out = await finalizeVoiceResult(result, cfg);
+  sendJson(res, 200, { ok: true, result: out.result, llmError: out.llmError });
 }
 
 async function handleAnalyzeChat(req, res) {
@@ -223,62 +207,131 @@ async function handleAnalyzeChat(req, res) {
     return;
   }
 
-  const chat = analyzeChat(raw);
   const cfg = body.llm && typeof body.llm === 'object' ? body.llm : null;
-  const useLLM = Boolean(cfg && cfg.apiKey && cfg.baseUrl && cfg.model);
+  const out = await analyzeChatFull(raw, cfg);
+  sendJson(res, 200, { ok: true, result: out.result });
+}
 
-  if (useLLM) {
-    const errors = [];
+// ── 浏览器内 Whisper 的模型文件代理 ──────────────────────────────────
+// 浏览器直连 hf-mirror 拉权重会被 CORS 拦（文件会 302 到 cas-bridge.xethub.hf.co，那一步不带 CORS 头），
+// 所以页面同源走 /api/hf/<repo>/<path>：Node 这里去 hf-mirror 取（可跟随重定向），顺手缓存到 data/models/。
+// 只放行 transformers.js 用的 ONNX Whisper 仓库，路径字符白名单，避免变成任意地址代理。
+const HF_MODEL_ALLOW = /^(?:onnx-community|Xenova)\/whisper-(?:tiny|base|small)\/[A-Za-z0-9_./-]+$/;
 
-    // 1) 精判：规则分最高的几条，带最近 6 条上文让模型出卡片
-    const targets = chat.messages
-      .filter((m) => m.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 6);
-    for (const msg of targets) {
-      const context = chat.messages
-        .slice(Math.max(0, msg.i - 6), msg.i)
-        .map((m) => `${m.sender}${m.time ? `(${m.time})` : ''}: ${m.text}`)
-        .join('\n');
-      try {
-        const llm = await analyzeWithLLM(msg.text, msg, cfg, context);
-        const merged = mergeResults(msg, llm);
-        Object.assign(msg, {
-          level: merged.level,
-          verdictText: merged.verdictText,
-          summary: merged.summary,
-          subtexts: merged.subtexts,
-          reply: merged.reply,
-          tip: merged.tip,
-          llmNote: merged.llmNote || '',
-          source: 'rules+llm',
-          refined: true,
-        });
-      } catch (err) {
-        errors.push(err.message || String(err));
-        break; // 接口级失败就不继续逐条重试
-      }
-    }
-
-    // 2) 整体概览
-    try {
-      chat.overview = await chatOverview(chat.messages, cfg);
-    } catch (err) {
-      errors.push(err.message || String(err));
-    }
-
-    // 精判可能改了 level：重新聚合说话人与关键片段
-    const summary = summarizeChat(chat.messages);
-    chat.speakers = summary.speakers;
-    chat.highlights = summary.highlights;
-    if (chat.overview && Array.isArray(chat.overview.keyIndices)) {
-      for (const m of chat.messages) m.keyMoment = chat.overview.keyIndices.includes(m.i);
-    }
-    chat.source = chat.messages.some((m) => m.refined) || chat.overview ? 'rules+llm' : 'rules';
-    chat.llmError = [...new Set(errors)].slice(0, 2).join('；');
+async function handleHfModel(res, relPath) {
+  let rel = relPath;
+  try {
+    rel = decodeURIComponent(relPath);
+  } catch {
+    /* 保持原样 */
+  }
+  if (!HF_MODEL_ALLOW.test(rel) || rel.includes('..')) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
+    return;
+  }
+  const cachePath = path.normalize(path.join(MODEL_CACHE_DIR, rel));
+  if (!cachePath.startsWith(MODEL_CACHE_DIR)) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
   }
 
-  sendJson(res, 200, { ok: true, result: chat });
+  // 1) 本地缓存命中
+  try {
+    const data = await readFile(cachePath);
+    const type = rel.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=86400' });
+    res.end(data);
+    return;
+  } catch {
+    /* 未缓存，去上游取 */
+  }
+
+  // 2) 上游 hf-mirror（Node fetch 会跟随 302 到 cas-bridge，不受浏览器 CORS 限制）
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 600000);
+  try {
+    const upstream = await fetch(`https://hf-mirror.com/${rel}`, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'human-hear' },
+    });
+    if (!upstream.ok) {
+      res.writeHead(upstream.status === 404 ? 404 : 502, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(`上游返回 ${upstream.status}`);
+      return;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    try {
+      await mkdir(path.dirname(cachePath), { recursive: true });
+      await writeFile(cachePath, buf);
+    } catch {
+      /* 缓存写失败不影响本次返回 */
+    }
+    const type = rel.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=86400' });
+    res.end(buf);
+  } catch (err) {
+    res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: false, error: '模型下载失败：' + (err.message || String(err)) }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 本机 ASR 代理：给浏览器页（以及纯静态模式下的备用链路）调用 8790 的 Whisper
+async function handleAsr(req, res) {
+  const body = await readBody(req, MAX_VOICE_BODY);
+  const b64 = typeof body.audio === 'string' ? body.audio : '';
+  if (!b64) {
+    sendJson(res, 400, { ok: false, error: '缺少音频数据' });
+    return;
+  }
+  let pcmBuf;
+  try {
+    pcmBuf = Buffer.from(b64, 'base64');
+  } catch {
+    sendJson(res, 400, { ok: false, error: '音频数据不是合法的 base64' });
+    return;
+  }
+  const duration = Math.floor(pcmBuf.length / 2) / TARGET_RATE;
+  if (duration < 0.4) {
+    sendJson(res, 400, { ok: false, error: '音频太短了（至少 0.4 秒）' });
+    return;
+  }
+  if (duration > 180) {
+    sendJson(res, 400, { ok: false, error: '音频太长了，先控制在 3 分钟以内' });
+    return;
+  }
+  try {
+    const timeoutMs = Math.min(600000, Math.round(90000 + duration * 3000));
+    const r = await transcribePcm(pcmBuf, { sampleRate: TARGET_RATE, timeoutMs });
+    sendJson(res, 200, { ok: true, asr: r });
+  } catch (err) {
+    sendJson(res, 200, { ok: false, error: err.message || String(err) });
+  }
+}
+
+// 本机 LLM 代理：浏览器页面直连模型接口会被 CORS 拦，跑在本机服务下时改走这里
+async function handleLLMChat(req, res) {
+  const body = await readBody(req, 512 * 1024);
+  const cfg = body.llm && typeof body.llm === 'object' ? body.llm : {};
+  const system = String(body.system ?? '').slice(0, 20000);
+  const user = String(body.user ?? '').slice(0, 120000);
+  if (!user) {
+    sendJson(res, 400, { ok: false, error: '缺少 user 提示内容' });
+    return;
+  }
+  try {
+    const content = await chatCompletion(cfg, system, user, {
+      temperature: typeof body.temperature === 'number' ? body.temperature : 0.3,
+      timeoutMs: Math.min(180000, Math.max(5000, Number(body.timeoutMs) || 60000)),
+      maxTokens: Number.isFinite(body.maxTokens) ? body.maxTokens : undefined,
+    });
+    sendJson(res, 200, { ok: true, content });
+  } catch (err) {
+    sendJson(res, 200, { ok: false, error: err.message || String(err) });
+  }
 }
 
 async function handleTestLLM(req, res) {
@@ -362,7 +415,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET' && pathname === '/api/health') {
-      sendJson(res, 200, { ok: true, name: 'human-hear', version: '0.4.0' });
+      sendJson(res, 200, { ok: true, name: 'human-hear', version: VERSION, frontend: 'local' });
       return;
     }
     if (req.method === 'GET' && pathname === '/api/asr-status') {
@@ -381,12 +434,50 @@ const server = http.createServer(async (req, res) => {
       await handleAnalyzeChat(req, res);
       return;
     }
+    if (req.method === 'POST' && pathname === '/api/asr') {
+      await handleAsr(req, res);
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/api/llm-chat') {
+      await handleLLMChat(req, res);
+      return;
+    }
     if (req.method === 'POST' && pathname === '/api/test-llm') {
       await handleTestLLM(req, res);
       return;
     }
+    if (req.method === 'GET' && pathname.startsWith('/api/hf/')) {
+      await handleHfModel(res, pathname.slice('/api/hf/'.length));
+      return;
+    }
     if (req.method === 'GET' || req.method === 'HEAD') {
-      await serveStatic(req, res, pathname);
+      // 浏览器直接 import 的分析内核（只放行 .mjs）
+      if (pathname.startsWith('/lib/')) {
+        await serveFrom(LIB_DIR, res, pathname.slice('/lib/'.length), new Set(['.mjs']));
+        return;
+      }
+      // 可选本地依赖（浏览器端 Whisper）：transformers.js 的 dist 与 onnxruntime-web 的 wasm
+      if (pathname.startsWith('/vendor/transformers/')) {
+        await serveFrom(
+          path.join(NODE_MODULES_DIR, '@huggingface', 'transformers', 'dist'),
+          res,
+          pathname.slice('/vendor/transformers/'.length),
+          new Set(['.js', '.mjs', '.json', '.wasm'])
+        );
+        return;
+      }
+      if (pathname.startsWith('/vendor/ort/')) {
+        await serveFrom(
+          path.join(NODE_MODULES_DIR, 'onnxruntime-web', 'dist'),
+          res,
+          pathname.slice('/vendor/ort/'.length),
+          new Set(['.js', '.mjs', '.wasm'])
+        );
+        return;
+      }
+      let rel = pathname;
+      if (rel === '/' || rel === '') rel = '/index.html';
+      await serveFrom(PUBLIC_DIR, res, rel, null);
       return;
     }
     sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });

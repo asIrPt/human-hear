@@ -1,7 +1,7 @@
 {
   "name": "human-hear",
-  "version": "0.4.0",
-  "description": "居心“可”测（human-hear）：文字 + 语气（语音，含本地 ASR 转写）+ 聊天记录（≤200 条）分析，规则打底 + LLM 可选增强的本地 Web 应用",
+  "version": "0.5.0",
+  "description": "居心“可”测（human-hear）：纯前端分析（文字 + 语气 + 聊天记录 ≤200 条），规则打底 + LLM 可选增强，ASR 可用本机 Whisper 或浏览器内 WASM Whisper",
   "type": "module",
   "private": true,
   "scripts": {
@@ -10,5 +10,8 @@
   },
   "engines": {
     "node": ">=18"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2"
   }
 }

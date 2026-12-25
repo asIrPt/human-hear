@@ -1,3 +1,14 @@
+import {
+  analyzeTextFull,
+  analyzeVoiceSamples,
+  finalizeVoiceResult,
+  analyzeChatFull,
+  parseChat,
+  MAX_CHAT_MESSAGES,
+} from '/lib/pipeline.mjs';
+import { setLLMTransport, testLLM } from '/lib/llm.mjs';
+import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
+
 (() => {
   const $ = (id) => document.getElementById(id);
 
@@ -48,6 +59,8 @@
   let history = loadHistory();
   let busy = false;
   let inputMode = 'single'; // 'single' 单句/语音 | 'chat' 聊天记录
+  let serverMode = false; // 页面是否挂在 Node 服务下（有 /api/health，可借本机 LLM / ASR 代理）
+  let serverAsrReady = false; // 本机 8790 ASR 是否就绪
 
   const CHAT_SAMPLE = `张三 2024-05-01 21:03:12
 改天再说吧，最近有点忙。
@@ -90,7 +103,7 @@
 
   // 语音状态
   const voice = {
-    payload: '',       // base64 的 16k 单声道 Int16 PCM
+    samples: null,     // 16k 单声道 Float32Array：语气分析直接用，ASR 也用它
     duration: 0,
     name: '',
     previewUrl: '',
@@ -271,7 +284,7 @@
       URL.revokeObjectURL(voice.previewUrl);
       voice.previewUrl = '';
     }
-    voice.payload = '';
+    voice.samples = null;
     voice.duration = 0;
     voice.name = '';
     audioFile.value = '';
@@ -304,7 +317,7 @@
       if (duration < 0.4) throw new Error('音频太短了（至少 0.4 秒）');
       if (duration > VOICE_MAX_SEC) throw new Error(`音频太长了（${Math.round(duration)} 秒，先控制在 3 分钟以内）`);
 
-      voice.payload = encodePcm16Base64(samples);
+      voice.samples = samples;
       voice.duration = duration;
       voice.name = name || '语音';
 
@@ -535,20 +548,12 @@
 
     setBusy(true);
     try {
-      const resp = await fetch('/api/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, llm: hasLLM() ? llmConfig : null }),
-      });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
-        renderError(data.error || `请求失败（${resp.status}）`);
-        return;
-      }
-      renderResult(data.result, data.llmError || '');
-      pushHistory(data.result);
+      // 纯前端：规则 + LLM 都在浏览器里跑（LLM 在服务模式下自动改走本机代理）
+      const out = await analyzeTextFull(text, hasLLM() ? llmConfig : null);
+      renderResult(out.result, out.llmError || '');
+      pushHistory(out.result);
     } catch (err) {
-      renderError(`连接本机服务失败：${err.message}。请确认 npm start 仍在运行。`);
+      renderError(`分析失败：${err.message}`);
     } finally {
       setBusy(false);
     }
@@ -556,7 +561,7 @@
 
   async function analyzeVoiceMode() {
     if (busy) return;
-    if (!voice.payload) {
+    if (!voice.samples) {
       dropZone.classList.remove('error');
       void dropZone.offsetWidth;
       dropZone.classList.add('error');
@@ -566,27 +571,80 @@
     }
     setBusy(true);
     try {
-      const resp = await fetch('/api/analyze-voice', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audio: voice.payload,
-          text: voiceText.value.trim(),
-          asr: asrToggle.checked,
-          llm: hasLLM() ? llmConfig : null,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
-        renderError(data.error || `请求失败（${resp.status}）`);
-        return;
+      let text = voiceText.value.trim().slice(0, 3000);
+      let asr = null;
+      let asrWarning = '';
+      if (!text && asrToggle.checked) {
+        const r = await runAsr(voice.samples);
+        if (r.ok) {
+          asr = r.asr;
+          if (r.text) text = r.text.slice(0, 3000);
+          else asrWarning = '没有识别出清晰的语音内容（可能是环境音、纯音乐，或说话太轻、太吵）。';
+        } else {
+          asrWarning = r.error || 'ASR 失败';
+        }
       }
-      renderResult(data.result, data.llmError || '');
-      pushHistory(data.result);
+
+      // 语气（纯浏览器）→ 叠 ASR 文字 → 可选 LLM
+      const result = analyzeVoiceSamples(voice.samples, { text });
+      result.asr = asr;
+      result.asrWarning = asrWarning;
+      const out = await finalizeVoiceResult(result, hasLLM() ? llmConfig : null);
+      renderResult(out.result, out.llmError || '');
+      pushHistory(out.result);
     } catch (err) {
-      renderError(`连接本机服务失败：${err.message}。请确认 npm start 仍在运行。`);
+      renderError(`分析失败：${err.message}`);
     } finally {
       setBusy(false);
+    }
+  }
+
+  // ASR：页面挂在 Node 服务下且本机 8790 就绪时走它（快、准）；否则用浏览器本地 Whisper（WASM）
+  async function runAsr(samples) {
+    if (serverMode && serverAsrReady) {
+      try {
+        const resp = await fetch('/api/asr', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ audio: encodePcm16Base64(samples) }),
+        });
+        const data = await resp.json();
+        if (data.ok && data.asr) return { ok: true, asr: data.asr, text: data.asr.text || '' };
+        return { ok: false, error: data.error || '本机 ASR 失败' };
+      } catch {
+        return runBrowserAsr(samples); // 服务端 ASR 请求失败就退回浏览器本地
+      }
+    }
+    return runBrowserAsr(samples);
+  }
+
+  async function runBrowserAsr(samples) {
+    asrStatus.className = 'asr-status';
+    asrStatus.textContent = '浏览器本地 ASR：准备中…';
+    try {
+      const text = await transcribeInBrowser(samples, {
+        model: 'onnx-community/whisper-base',
+        language: 'zh',
+        onProgress: (p) => {
+          if (p.status === 'progress' && p.total) {
+            const pct = Math.min(100, Math.round((p.loaded / p.total) * 100));
+            asrStatus.textContent = `浏览器本地 ASR：下载模型 ${p.file || ''} ${pct}%（首次约 80MB，之后走缓存）`;
+          } else if (p.status === 'initiate' || p.status === 'download') {
+            asrStatus.textContent = `浏览器本地 ASR：加载模型 ${p.file || ''}`;
+          }
+        },
+      });
+      asrStatus.textContent = '浏览器本地 ASR 已就绪 · whisper-base（离线）';
+      asrStatus.className = 'asr-status ok';
+      return {
+        ok: true,
+        asr: { text, language: 'zh', backend: 'transformers.js', model: 'whisper-base', segments: [] },
+        text,
+      };
+    } catch (err) {
+      asrStatus.textContent = `浏览器本地 ASR 失败：${err.message}`;
+      asrStatus.className = 'asr-status err';
+      return { ok: false, error: `浏览器本地 ASR 失败：${err.message}` };
     }
   }
 
@@ -594,7 +652,7 @@
   function analyze(textOverride) {
     if (inputMode === 'chat') return analyzeChatMode();
     if (textOverride !== undefined) return analyzeTextMode(textOverride);
-    if (voice.payload) return analyzeVoiceMode();
+    if (voice.samples) return analyzeVoiceMode();
     if (voiceText.value.trim()) return analyzeTextMode();
     voiceText.focus();
   }
@@ -607,21 +665,24 @@
       return;
     }
     if (busy) return;
+
+    const parsed = parseChat(raw);
+    if (!parsed.length) {
+      renderError('没认出聊天格式。支持：①「昵称 2024-05-01 21:03:12」下一行写内容；②「2024-05-01 21:03:12 昵称(123456)」；③「[21:03] 昵称：内容」；④「昵称：内容」');
+      return;
+    }
+    if (parsed.length > MAX_CHAT_MESSAGES) {
+      renderError(`聊天记录有 ${parsed.length} 条，先控制在 ${MAX_CHAT_MESSAGES} 条以内（可以截取最要紧的一段）`);
+      return;
+    }
+
     setBusy(true);
     try {
-      const resp = await fetch('/api/analyze-chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ raw, llm: hasLLM() ? llmConfig : null }),
-      });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
-        renderError(data.error || `请求失败（${resp.status}）`);
-        return;
-      }
-      renderChatResult(data.result);
+      // 纯前端：规则逐条 + 可选 LLM（精判 + 概览）都在浏览器里编排
+      const out = await analyzeChatFull(raw, hasLLM() ? llmConfig : null);
+      renderChatResult(out.result);
     } catch (err) {
-      renderError(`连接本机服务失败：${err.message}。请确认 npm start 仍在运行。`);
+      renderError(`分析失败：${err.message}`);
     } finally {
       setBusy(false);
     }
@@ -1102,19 +1163,10 @@
     testLLMBtn.disabled = true;
     testLLMBtn.textContent = '测试中…';
     try {
-      const resp = await fetch('/api/test-llm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ llm: cfg }),
-      });
-      const data = await resp.json();
-      if (data.ok) {
-        showSettingsStatus('ok', `连接成功：${data.model} 正常响应（${data.reply || '正常'}）。保存后生效。`);
-      } else {
-        showSettingsStatus('err', `连接失败：${data.error}`);
-      }
+      const data = await testLLM(cfg); // 服务模式下自动走本机代理，纯静态时直连模型接口
+      showSettingsStatus('ok', `连接成功：${data.model} 正常响应（${data.reply || '正常'}）。保存后生效。`);
     } catch (err) {
-      showSettingsStatus('err', `请求本机服务失败：${err.message}`);
+      showSettingsStatus('err', `连接失败：${err.message}`);
     } finally {
       testLLMBtn.disabled = false;
       testLLMBtn.textContent = '测试连接';
@@ -1170,7 +1222,7 @@
   voiceText.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
-      if (voice.payload) analyzeVoiceMode();
+      if (voice.samples) analyzeVoiceMode();
       else analyzeTextMode();
     }
   });
@@ -1235,25 +1287,75 @@
 
   // ── ASR 服务状态 ─────────────────────────────────────────────
   async function refreshAsrStatus() {
+    if (!serverMode) {
+      asrStatus.textContent = isBrowserAsrLoaded()
+        ? '浏览器本地 ASR 已就绪 · whisper-base（离线）'
+        : '浏览器本地 ASR：首次使用会下载 whisper-base 模型（约 80MB，来自 hf-mirror），之后可离线使用';
+      asrStatus.className = isBrowserAsrLoaded() ? 'asr-status ok' : 'asr-status';
+      return;
+    }
     try {
       const resp = await fetch('/api/asr-status');
       const data = await resp.json();
       const a = data.asr || {};
+      serverAsrReady = Boolean(a.ok);
       if (a.ok) {
         asrStatus.textContent = `ASR 已就绪 · ${a.backend || 'whisper'}${a.model ? ` · ${a.model}` : ''}`;
         asrStatus.className = 'asr-status ok';
       } else {
-        asrStatus.textContent = `ASR 未就绪（${a.error || '未检测到服务'}）：文字留空时只分析语气`;
+        asrStatus.textContent = `本机 ASR 未就绪（${a.error || '未检测到服务'}）：文字留空时会改用浏览器本地 Whisper（首次下载约 80MB）`;
         asrStatus.className = 'asr-status err';
       }
     } catch {
+      serverAsrReady = false;
       asrStatus.textContent = '';
     }
   }
 
+  // ── 运行时探测 ──────────────────────────────────────────────
+  // 页面挂在 Node 服务下（有 /api/health）时：LLM 走本机 /api/llm-chat 代理绕开 CORS，ASR 优先用本机 8790。
+  // 纯静态 / 手机 WebView 下没有服务：LLM 直连模型接口，ASR 用浏览器本地 Whisper。
+  async function initRuntime() {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1500);
+      const resp = await fetch('/api/health', { signal: controller.signal });
+      clearTimeout(timer);
+      if (resp.ok) {
+        const j = await resp.json();
+        serverMode = Boolean(j && j.ok && j.name === 'human-hear');
+      }
+    } catch {
+      serverMode = false;
+    }
+
+    if (serverMode) {
+      setLLMTransport(async (cfg, system, user, opts = {}) => {
+        const resp = await fetch('/api/llm-chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            llm: cfg,
+            system,
+            user,
+            temperature: opts.temperature,
+            timeoutMs: opts.timeoutMs,
+            maxTokens: opts.maxTokens,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error(data.error || `LLM 代理失败（${resp.status}）`);
+        return data.content;
+      });
+    } else {
+      setLLMTransport(null);
+    }
+    await refreshAsrStatus();
+  }
+
   // ── 启动 ────────────────────────────────────────────────────
   refreshEnginePill();
-  refreshAsrStatus();
   renderHistory();
   setInputMode('single');
+  initRuntime();
 })();
