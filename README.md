@@ -26,6 +26,29 @@ npm start        # 等价于 node server.mjs
 - **LLM**：页面能访问 `/api/health` 时自动把模型调用改走本机 `POST /api/llm-chat` 代理（绕开浏览器 CORS）；纯静态/无服务时直连模型接口（对方必须允许跨域，否则卡片会提示原因并退回规则结果）。
 - 于是：**没有 Node 也能用**——把 `public/` 和 `lib/` 一起静态托管（或以后塞进手机 WebView），规则、语气、聊天记录、浏览器 ASR 全都照常；只有想用本机 8790 ASR 或绕过 CORS 时才需要 `node server.mjs`。
 
+## Android App（0.6.0 起，Capacitor 9）
+
+`android/` 是 Capacitor 原生工程，APK 完全独立运行、**不需要电脑或 Node 服务**：
+
+- **分析全在 WebView 里跑**：规则、语气、聊天记录与网页版同一套 `lib/*.mjs`（`scripts/build-web.mjs` 把 `public + lib + vendor(transformers/ort) + models` 组装进 `dist/`，`cap sync` 再拷到 `android/app/src/main/assets/public`）。
+- **ASR 离线内置**：`onnx-community/whisper-base` q8 模型（约 76MB）直接打进 APK（`dist/models/…`），worker 收到 `modelHost=origin+'/models/'` 后同源加载、不发任何网络请求。
+- **LLM**：App 内用 `CapacitorHttp.post` 原生请求（绕开 WebView CORS），设置里照常填 baseUrl / apiKey / model。
+- **原生系统音录制** `android/app/src/main/java/com/asirpt/humanhear/SystemAudioPlugin.java` + `SystemAudioService.java`：
+  - `window.Capacitor.Plugins.SystemAudio`：`isSupported()` / `start()` / `stop()`；`start()` 先申请 `RECORD_AUDIO`，再弹系统 `MediaProjection` 授权 → 前台服务（`foregroundServiceType="mediaProjection"` + 通知）→ `AudioPlaybackCaptureConfiguration`（USAGE_MEDIA / USAGE_GAME / USAGE_UNKNOWN）+ `AudioRecord` 16k 单声道 PCM16，缓存到内存（上限 3 分钟）。
+  - `stop()` 返回 `{ pcmBase64, sampleRate:16000, durationSec, endedEarly }`，页面转成 `Float32Array` 并生成 WAV 预览，之后与普通语音走同一条语气 + ASR + 提示卡管线。
+  - **能录到**：正在播放的媒体声音（视频/音乐/允许被捕获的语音消息等）；**录不到**：`USAGE_VOICE_COMMUNICATION` 的通话（微信/QQ 语音通话等）、声明禁止捕获的 App、DRM 内容。每次录制都要用户点一次系统授权；Android 10（API 29）以下不可用。
+  - 系统提前结束（用户在通知栏/浮条点停止）时，`stop()` 仍会返回已缓存的数据（`endedEarly:true`）。
+- **构建**（本机已验证）：需要 JDK 17+（本机 JDK 25 可用）、Android SDK（`platform-tools`、`platforms;android-37.0`、`build-tools;37.0.0`，`android/local.properties` 写 `sdk.dir`）。
+  ```powershell
+  npm run build:web
+  npx cap sync android
+  $env:JAVA_HOME='<你的 JDK 目录>'; $env:ANDROID_HOME='<你的 Android SDK 目录>'
+  cd android; .\gradlew.bat assembleDebug
+  # 产物：android/app/build/outputs/apk/debug/app-debug.apk（debug 签名，约 81MB）
+  ```
+  若 Maven Central 拉依赖不稳，可在 `GRADLE_USER_HOME/init.d/` 放一个把 `repo.maven.apache.org`/`dl.google.com` 重写到 `maven.aliyun.com` 的 init 脚本（本机构建时用过）。
+- **未覆盖**：iOS 工程、APK 上真机的系统音捕获实测（本机无 USB 设备，只验证了编译 + WebView 层用注入的 Capacitor mock 走通全链路）。
+
 ## 输入
 
 一个输入区，两样都行，可以只给其一，也可以一起给：
@@ -115,7 +138,10 @@ human-hear/
 │  ├─ app.js             # ES module：输入、语音解码与录音、结果渲染；直接调 lib/pipeline.mjs
 │  ├─ asr-browser.mjs    # 浏览器端 ASR 主线程封装
 │  └─ asr-worker.mjs     # 模块 Worker：transformers.js + onnxruntime-web(wasm) 跑 Whisper
-├─ node_modules/         # 只用于 /vendor 静态提供 transformers.js 与 ort wasm（不进 git）
+├─ scripts/build-web.mjs # 组装 dist/（public + lib + vendor + Whisper 模型），供 Capacitor 使用
+├─ capacitor.config.json # Capacitor 配置（appId com.asirpt.humanhear，webDir dist）
+├─ android/              # Capacitor Android 工程（含 SystemAudio 原生插件与前台服务）
+├─ node_modules/         # /vendor 静态文件与 Capacitor 依赖（不进 git）
 └─ package.json
 ```
 

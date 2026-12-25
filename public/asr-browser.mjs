@@ -49,13 +49,13 @@ export function isBrowserAsrLoaded() {
  * @returns {Promise<string>} 识别文字
  */
 export function transcribeInBrowser(samples, opts = {}) {
-  const { model = 'onnx-community/whisper-base', language = 'zh', onProgress } = opts;
+  const { model = 'onnx-community/whisper-base', language = 'zh', onProgress, modelHost, modelTemplate } = opts;
   const w = ensureWorker();
   const id = ++seq;
   // 复制一份再 transfer，原始 samples 还要留给语气分析
   const copy = new Float32Array(samples);
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject, onProgress });
-    w.postMessage({ id, type: 'transcribe', samples: copy, model, language }, [copy.buffer]);
+    w.postMessage({ id, type: 'transcribe', samples: copy, model, language, modelHost, modelTemplate }, [copy.buffer]);
   });
 }

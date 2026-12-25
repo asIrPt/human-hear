@@ -22,7 +22,7 @@ const NODE_MODULES_DIR = path.join(__dirname, 'node_modules');
 const MODEL_CACHE_DIR = path.join(__dirname, 'data', 'models');
 const PORT = Number(process.env.PORT) || 5183;
 const HOST = process.env.HOST || '127.0.0.1';
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const MAX_BODY = 256 * 1024;
 // 语音：16k 单声道 Int16，3 分钟约 5.8MB，base64 后约 7.7MB
 const MAX_VOICE_BODY = 14 * 1024 * 1024;

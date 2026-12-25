@@ -20,21 +20,42 @@ self.fetch = async (input, init) => {
 
 env.allowLocalModels = false;
 env.useBrowserCache = true;
-env.remotePathTemplate = '{model}/resolve/{revision}/';
 
-// 模型文件来源：优先走同源 /api/hf/（本机 Node 服务代理到 hf-mirror 并缓存，绕开 CORS）；
-// 纯静态部署没有这个接口时，失败后自动退回直连 hf-mirror。
+// 模型文件来源（优先级从高到低）：
+//  local —— App 包内自带（页面消息里带 modelHost=origin+'/models/'，完全离线）
+//  home  —— 同源 /api/hf/（本机 Node 服务代理到 hf-mirror 并缓存，绕开 CORS）
+//  hf    —— 直连 hf-mirror（纯静态兜底，可能被 CORS 拦）
 const origin = (self.location && self.location.origin) || '';
-let usingHomeProxy = Boolean(origin && origin.startsWith('http') && !origin.startsWith('file:'));
-env.remoteHost = usingHomeProxy ? `${origin}/api/hf/` : 'https://hf-mirror.com/';
+const HF_MIRROR = 'https://hf-mirror.com/';
+let modelSource = '';
+let transcriberPromise = null;
+let currentModel = '';
+let currentDtype = '';
+
+function applyModelSource(source, host, template) {
+  if (source === 'local') {
+    env.remoteHost = host;
+    env.remotePathTemplate = template || '{model}/';
+  } else if (source === 'home') {
+    env.remoteHost = `${origin}/api/hf/`;
+    env.remotePathTemplate = '{model}/resolve/{revision}/';
+  } else {
+    env.remoteHost = HF_MIRROR;
+    env.remotePathTemplate = '{model}/resolve/{revision}/';
+  }
+  if (modelSource !== source || host !== env.remoteHost) {
+    modelSource = source;
+    transcriberPromise = null;
+    currentModel = '';
+    currentDtype = '';
+  }
+}
+
+applyModelSource(origin && origin.startsWith('http') && !origin.startsWith('file:') ? 'home' : 'hf');
 if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {
   env.backends.onnx.wasm.wasmPaths = '/vendor/ort/';
   env.backends.onnx.wasm.numThreads = 1; // 没有 COOP/COEP 头时多线程起不来，单线程最稳
 }
-
-let transcriberPromise = null;
-let currentModel = '';
-let currentDtype = '';
 
 /**
  * Whisper 在静音/纯噪声上容易输出固定套话或复读机，直接丢掉（与 PC 端 8790 的过滤口径一致）。
@@ -84,20 +105,19 @@ function getTranscriber(model, dtype) {
 }
 
 self.onmessage = async (e) => {
-  const { id, type, samples, model, language } = e.data || {};
+  const { id, type, samples, model, language, modelHost, modelTemplate } = e.data || {};
   try {
     if (type === 'transcribe') {
       const wantModel = model || 'onnx-community/whisper-base';
+      if (modelHost) applyModelSource('local', modelHost, modelTemplate);
       let transcriber;
       try {
         try {
           transcriber = await getTranscriber(wantModel, 'q8');
         } catch (firstErr) {
-          // 同源代理不可用（纯静态部署）时退回直连 hf-mirror 再试一次
-          if (usingHomeProxy) {
-            usingHomeProxy = false;
-            env.remoteHost = 'https://hf-mirror.com/';
-            transcriberPromise = null;
+          // 包内模型/同源代理不可用时，退回直连 hf-mirror 再试一次
+          if (modelSource !== 'hf') {
+            applyModelSource('hf');
             transcriber = await getTranscriber(wantModel, 'q8');
           } else {
             throw firstErr;

@@ -118,7 +118,23 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     sysTimer: null,
     sysStartedAt: 0,
     sysStream: null,
+    // App 原生系统音录制（Android MediaProjection + AudioPlaybackCapture）
+    nativeSysRecording: false,
+    nativeSysEpoch: 0,
+    nativeSysStartedAt: 0,
   };
+
+  function isNativeApp() {
+    return Boolean(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform());
+  }
+
+  function getSystemAudioPlugin() {
+    try {
+      return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SystemAudio) || null;
+    } catch {
+      return null;
+    }
+  }
 
   // ── 存取配置 ────────────────────────────────────────────────
   function loadLLM() {
@@ -278,6 +294,50 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     return btoa(binary);
   }
 
+  // base64(Int16LE mono 16k) → Float32Array(-1..1)
+  function base64Pcm16ToFloats(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const n = Math.floor(bytes.length / 2);
+    const i16 = new Int16Array(bytes.buffer, 0, n);
+    const f = new Float32Array(n);
+    for (let i = 0; i < n; i++) f[i] = i16[i] / 32768;
+    return f;
+  }
+
+  // base64(Int16LE mono) → 可直接给 <audio> 播放的 wav Blob（用于录完后的预览）
+  function pcm16ToWavBlob(b64, sampleRate = 16000) {
+    const bin = atob(b64);
+    const pcm = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) pcm[i] = bin.charCodeAt(i);
+    const header = new ArrayBuffer(44);
+    const dv = new DataView(header);
+    const w = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, 'RIFF'); dv.setUint32(4, 36 + pcm.length, true); w(8, 'WAVE'); w(12, 'fmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, sampleRate, true); dv.setUint32(28, sampleRate * 2, true);
+    dv.setUint16(32, 2, true); dv.setUint16(34, 16, true); w(36, 'data'); dv.setUint32(40, pcm.length, true);
+    return new Blob([header, pcm], { type: 'audio/wav' });
+  }
+
+  // 解码结果就绪后统一落到输入区（文件、浏览器录音、App 原生系统音录音共用）
+  function applyDecodedVoice(samples, duration, name, blob) {
+    voice.samples = samples;
+    voice.duration = duration;
+    voice.name = name || '语音';
+
+    if (voice.previewUrl) URL.revokeObjectURL(voice.previewUrl);
+    voice.previewUrl = URL.createObjectURL(blob);
+    audioPreview.src = voice.previewUrl;
+    audioPreview.hidden = false;
+
+    dropZone.classList.remove('busy', 'error');
+    dropZone.classList.add('has-file');
+    dzTitle.textContent = voice.name;
+    dzSub.textContent = `${duration.toFixed(1)} 秒 · 已就绪，点「听一听」开始分析；换一段可再点这里`;
+  }
+
   function resetVoice(msg = '') {
     voiceEpoch += 1;
     if (voice.previewUrl) {
@@ -317,19 +377,7 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
       if (duration < 0.4) throw new Error('音频太短了（至少 0.4 秒）');
       if (duration > VOICE_MAX_SEC) throw new Error(`音频太长了（${Math.round(duration)} 秒，先控制在 3 分钟以内）`);
 
-      voice.samples = samples;
-      voice.duration = duration;
-      voice.name = name || '语音';
-
-      if (voice.previewUrl) URL.revokeObjectURL(voice.previewUrl);
-      voice.previewUrl = URL.createObjectURL(blob);
-      audioPreview.src = voice.previewUrl;
-      audioPreview.hidden = false;
-
-      dropZone.classList.remove('busy');
-      dropZone.classList.add('has-file');
-      dzTitle.textContent = voice.name;
-      dzSub.textContent = `${duration.toFixed(1)} 秒 · 已就绪，点「听一听」开始分析；换一段可再点这里`;
+      applyDecodedVoice(samples, duration, name || '语音', blob);
     } catch (err) {
       if (epoch !== voiceEpoch) return;
       resetVoice('这段音频没能解码');
@@ -448,6 +496,10 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
   }
 
   function stopSystemRecording() {
+    if (voice.nativeSysRecording) {
+      stopNativeSystemRecording();
+      return;
+    }
     if (voice.sysRecorder && voice.sysRecorder.state !== 'inactive') {
       try { voice.sysRecorder.stop(); } catch {}
     }
@@ -458,7 +510,66 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     sysRecordLabel.textContent = '录系统音';
   }
 
+  // ── App（Android）原生系统音录制：MediaProjection + AudioPlaybackCapture ──
+  // 需要每次弹系统授权；只能录到"允许被捕获"的媒体类声音（通话类默认录不到）。
+  async function startNativeSystemRecording() {
+    const plugin = getSystemAudioPlugin();
+    if (!plugin) {
+      showRecordError('当前 App 没有系统音录制插件', '请使用带 SystemAudio 原生插件的安装包');
+      return;
+    }
+    if (voice.recorder && voice.recorder.state !== 'inactive') stopRecording();
+    try {
+      dropZone.classList.remove('error');
+      await plugin.start();
+      // 用占位 recorder 让现有的"是否正在录系统音"判断（清空/换文件/切换输入时自动停）都能生效
+      voice.sysRecorder = { state: 'recording', stop() {} };
+      voice.nativeSysRecording = true;
+      voice.nativeSysEpoch = voiceEpoch;
+      voice.nativeSysStartedAt = Date.now();
+      sysRecordBtn.classList.add('recording');
+      sysRecordLabel.textContent = '停止 0:00';
+      clearInterval(voice.sysTimer);
+      voice.sysTimer = setInterval(() => {
+        const sec = Math.floor((Date.now() - voice.nativeSysStartedAt) / 1000);
+        sysRecordLabel.textContent = `停止 ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+        if (sec >= VOICE_MAX_SEC) stopSystemRecording();
+      }, 250);
+    } catch (err) {
+      const msg = (err && err.message) || String(err);
+      if (/cancel|取消|denied|拒绝/i.test(msg)) {
+        showRecordError('没有开始录制系统音', '你取消或拒绝了系统授权。再点一次「录系统音」，在弹窗里允许录制/共享音频');
+      } else {
+        showRecordError('没能开始录制系统音', msg);
+      }
+    }
+  }
+
+  async function stopNativeSystemRecording() {
+    const plugin = getSystemAudioPlugin();
+    const epoch = voice.nativeSysEpoch;
+    voice.nativeSysRecording = false;
+    voice.sysRecorder = null;
+    clearInterval(voice.sysTimer);
+    voice.sysTimer = null;
+    sysRecordBtn.classList.remove('recording');
+    sysRecordLabel.textContent = '录系统音';
+    if (!plugin) return;
+    try {
+      const res = await plugin.stop();
+      if (epoch !== voiceEpoch) return; // 录制期间被清空/换了文件，这段作废
+      if (!res || !res.pcmBase64) throw new Error((res && res.error) || '没有录到系统声音');
+      const samples = base64Pcm16ToFloats(res.pcmBase64);
+      const duration = Number(res.durationSec) || samples.length / 16000;
+      if (duration < 0.4) throw new Error('录到的声音太短了（至少 0.4 秒）');
+      applyDecodedVoice(samples, duration, '系统音录音', pcm16ToWavBlob(res.pcmBase64, 16000));
+    } catch (err) {
+      showRecordError('录制系统音失败', (err && err.message) || String(err));
+    }
+  }
+
   async function startSystemRecording() {
+    if (isNativeApp()) return startNativeSystemRecording();
     // 和麦克风录音一样：必须是安全页面（本机 127.0.0.1 或 https）
     if (!window.isSecureContext) {
       showRecordError(
@@ -622,19 +733,26 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     asrStatus.className = 'asr-status';
     asrStatus.textContent = '浏览器本地 ASR：准备中…';
     try {
+      const nativeNow = isNativeApp();
       const text = await transcribeInBrowser(samples, {
         model: 'onnx-community/whisper-base',
         language: 'zh',
+        // App 包内自带模型（dist/models），同源加载、完全离线；网页版留空走 /api/hf 或 hf-mirror
+        modelHost: nativeNow ? `${location.origin}/models/` : undefined,
+        modelTemplate: nativeNow ? '{model}/' : undefined,
         onProgress: (p) => {
+          const label = nativeNow ? 'App 内置 ASR' : '浏览器本地 ASR';
           if (p.status === 'progress' && p.total) {
             const pct = Math.min(100, Math.round((p.loaded / p.total) * 100));
-            asrStatus.textContent = `浏览器本地 ASR：下载模型 ${p.file || ''} ${pct}%（首次约 80MB，之后走缓存）`;
+            asrStatus.textContent = nativeNow
+              ? `${label}：加载内置模型 ${p.file || ''} ${pct}%`
+              : `${label}：下载模型 ${p.file || ''} ${pct}%（首次约 80MB，之后走缓存）`;
           } else if (p.status === 'initiate' || p.status === 'download') {
-            asrStatus.textContent = `浏览器本地 ASR：加载模型 ${p.file || ''}`;
+            asrStatus.textContent = `${label}：加载模型 ${p.file || ''}`;
           }
         },
       });
-      asrStatus.textContent = '浏览器本地 ASR 已就绪 · whisper-base（离线）';
+      asrStatus.textContent = nativeNow ? 'App 内置 ASR 已就绪 · whisper-base（离线）' : '浏览器本地 ASR 已就绪 · whisper-base（离线）';
       asrStatus.className = 'asr-status ok';
       return {
         ok: true,
@@ -1288,6 +1406,13 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
   // ── ASR 服务状态 ─────────────────────────────────────────────
   async function refreshAsrStatus() {
     if (!serverMode) {
+      if (isNativeApp()) {
+        asrStatus.textContent = isBrowserAsrLoaded()
+          ? 'App 内置 ASR 已就绪 · whisper-base（离线）'
+          : 'App 内置 ASR：whisper-base 模型已打包在应用里，首次识别时加载（完全离线）';
+        asrStatus.className = isBrowserAsrLoaded() ? 'asr-status ok' : 'asr-status';
+        return;
+      }
       asrStatus.textContent = isBrowserAsrLoaded()
         ? '浏览器本地 ASR 已就绪 · whisper-base（离线）'
         : '浏览器本地 ASR：首次使用会下载 whisper-base 模型（约 80MB，来自 hf-mirror），之后可离线使用';
@@ -1316,6 +1441,52 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
   // 页面挂在 Node 服务下（有 /api/health）时：LLM 走本机 /api/llm-chat 代理绕开 CORS，ASR 优先用本机 8790。
   // 纯静态 / 手机 WebView 下没有服务：LLM 直连模型接口，ASR 用浏览器本地 Whisper。
   async function initRuntime() {
+    // App（Capacitor Android）内没有 Node 服务：LLM 用 CapacitorHttp 原生请求绕开 WebView CORS；
+    // 浏览器内 ASR 用包内自带模型；系统音录制走原生插件。
+    if (isNativeApp()) {
+      serverMode = false;
+      setLLMTransport(async (cfg, system, user, opts = {}) => {
+        const http = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.CapacitorHttp;
+        if (!http || typeof http.post !== 'function') throw new Error('当前 App 缺少原生 HTTP 插件');
+        let base = String(cfg.baseUrl || '').trim().replace(/\/+$/, '');
+        if (!base) throw new Error('未填写 LLM 接口地址');
+        if (!/\/chat\/completions$/.test(base)) {
+          if (!/\/v\d+$/.test(base)) base += '/v1';
+          base += '/chat/completions';
+        }
+        const body = {
+          model: String(cfg.model || '').trim(),
+          temperature: typeof opts.temperature === 'number' ? opts.temperature : 0.3,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: user },
+          ],
+        };
+        if (opts.maxTokens) body.max_tokens = opts.maxTokens;
+        const res = await http.post({
+          url: base,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${String(cfg.apiKey || '').trim()}`,
+          },
+          data: body,
+        });
+        let payload = res && res.data;
+        if (typeof payload === 'string') {
+          try { payload = JSON.parse(payload); } catch {}
+        }
+        if (!res || !res.status || res.status < 200 || res.status >= 300) {
+          const detail = payload && payload.error && payload.error.message ? payload.error.message : JSON.stringify(payload || {}).slice(0, 200);
+          throw new Error(`LLM 接口返回 ${res ? res.status : '?'}：${detail}`);
+        }
+        const content = payload && payload.choices && payload.choices[0] && payload.choices[0].message && payload.choices[0].message.content;
+        if (!content) throw new Error('模型没有返回内容');
+        return content;
+      });
+      await refreshAsrStatus();
+      return;
+    }
+
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 1500);
