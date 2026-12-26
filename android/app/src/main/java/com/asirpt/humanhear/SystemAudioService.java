@@ -102,8 +102,10 @@ public class SystemAudioService extends Service {
         }
 
         if (ACTION_START.equals(action)) {
-            startForegroundCompat();
             try {
+                // 放在 try 里：Android 14+ 若前台服务/权限/授权时序不满足，这里会抛 SecurityException，
+                // 不能让异常把进程带崩，要把原因回传给页面
+                startForegroundCompat();
                 int resultCode = intent.getIntExtra("resultCode", 0);
                 Intent data = intent.getParcelableExtra("data");
                 if (data == null) throw new IllegalStateException("缺少录屏/录音授权数据");
@@ -175,12 +177,20 @@ public class SystemAudioService extends Service {
                 if (l != null) l.onEvent(true, "started");
             } catch (Exception e) {
                 Log.e(TAG, "startCapture failed", e);
-                sError = e.getMessage() != null ? e.getMessage() : e.toString();
+                String detail = e.getMessage() != null ? e.getMessage() : e.toString();
+                sError = detail + "（" + e.getClass().getSimpleName() + "）";
                 sCapturing = false;
                 Listener l = startListener;
                 startListener = null;
                 if (l != null) l.onEvent(false, sError);
-                stopCapture(false);
+                try {
+                    stopCapture(false);
+                } catch (Exception ignored) {
+                }
+                try {
+                    stopSelf();
+                } catch (Exception ignored) {
+                }
             }
             return START_NOT_STICKY;
         }

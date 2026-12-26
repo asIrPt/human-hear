@@ -562,6 +562,19 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
       const samples = base64Pcm16ToFloats(res.pcmBase64);
       const duration = Number(res.durationSec) || samples.length / 16000;
       if (duration < 0.4) throw new Error('录到的声音太短了（至少 0.4 秒）');
+      // 全是静音通常不是"没点停止"，而是系统/对方 App 不允许被捕获（通话、微信语音消息等常见）
+      let peak = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const a = Math.abs(samples[i]);
+        if (a > peak) peak = a;
+      }
+      if (peak < 0.0015) {
+        showRecordError(
+          '录到的全是静音',
+          '系统没有把任何声音传给应用：常见原因是正在播放的 App 不允许被捕获（微信语音消息、语音通话等），或设备/系统限制了内录。可先放一段音乐或视频验证功能；也可以改用「录一段」对着外放录'
+        );
+        return;
+      }
       applyDecodedVoice(samples, duration, '系统音录音', pcm16ToWavBlob(res.pcmBase64, 16000));
     } catch (err) {
       showRecordError('录制系统音失败', (err && err.message) || String(err));

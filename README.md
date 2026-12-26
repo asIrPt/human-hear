@@ -38,6 +38,8 @@ npm start        # 等价于 node server.mjs
   - `stop()` 返回 `{ pcmBase64, sampleRate:16000, durationSec, endedEarly }`，页面转成 `Float32Array` 并生成 WAV 预览，之后与普通语音走同一条语气 + ASR + 提示卡管线。
   - **能录到**：正在播放的媒体声音（视频/音乐/允许被捕获的语音消息等）；**录不到**：`USAGE_VOICE_COMMUNICATION` 的通话（微信/QQ 语音通话等）、声明禁止捕获的 App、DRM 内容。每次录制都要用户点一次系统授权；Android 10（API 29）以下不可用。
   - 系统提前结束（用户在通知栏/浮条点停止）时，`stop()` 仍会返回已缓存的数据（`endedEarly:true`）。
+  - 录到的 PCM 峰值低于 -56dBFS 时判定为**全程静音**并给出提示（通常是正在播放的 App 禁止被捕获 / 系统限制内录），不再把一段静音当语音去分析。
+- **0.6.1 修复**：`AndroidManifest.xml` 补上 `MODIFY_AUDIO_SETTINGS`。Capacitor 的 `BridgeWebChromeClient` 在 WebView 用麦克风时会同时请求 `RECORD_AUDIO` 与 `MODIFY_AUDIO_SETTINGS`，且要求**全部**授予才放行；不声明后者会被 Android 直接判定为拒绝，导致「授权了录音权限，App 里点『录一段』仍报麦克风被拒绝」。`SystemAudioService` 的前台服务启动也移进 try/catch，异常直接回传给页面而不是静默超时。
 - **构建**（本机已验证）：需要 JDK 17+（本机 JDK 25 可用）、Android SDK（`platform-tools`、`platforms;android-37.0`、`build-tools;37.0.0`，`android/local.properties` 写 `sdk.dir`）。
   ```powershell
   npm run build:web
