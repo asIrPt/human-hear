@@ -1,12 +1,14 @@
 import {
   analyzeTextFull,
   analyzeVoiceSamples,
-  finalizeVoiceResult,
+  processVoiceWithLLM,
   analyzeChatFull,
   parseChat,
   MAX_CHAT_MESSAGES,
 } from '/lib/pipeline.mjs';
 import { setLLMTransport, testLLM } from '/lib/llm.mjs';
+import { prepareForAsr } from '/lib/audio-prep.mjs';
+import { applyAsrFixes } from '/lib/asr-fix.mjs';
 import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
 
 (() => {
@@ -699,21 +701,32 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
       let asr = null;
       let asrWarning = '';
       if (!text && asrToggle.checked) {
-        const r = await runAsr(voice.samples);
-        if (r.ok) {
-          asr = r.asr;
-          if (r.text) text = r.text.slice(0, 3000);
-          else asrWarning = '没有识别出清晰的语音内容（可能是环境音、纯音乐，或说话太轻、太吵）。';
+        // 送 ASR 前：裁掉首尾静音、压缩过长停顿、峰值归一到 -3dBFS（原始采样留给语气分析）
+        const prep = prepareForAsr(voice.samples);
+        if (prep.silent) {
+          asrWarning = '这段录音几乎全是静音（没有说话声），就不送识别了。';
         } else {
-          asrWarning = r.error || 'ASR 失败';
+          const r = await runAsr(prep.samples);
+          if (r.ok) {
+            asr = r.asr;
+            if (r.text) {
+              // 规则层的同音字修正（好吧/你忙吧/再说…）；LLM 纠错在下一步继续做
+              text = applyAsrFixes(r.text.slice(0, 3000));
+              asr = { ...asr, text };
+            } else {
+              asrWarning = '没有识别出清晰的语音内容（可能是环境音、纯音乐，或说话太轻、太吵）。';
+            }
+          } else {
+            asrWarning = r.error || 'ASR 失败';
+          }
         }
       }
 
-      // 语气（纯浏览器）→ 叠 ASR 文字 → 可选 LLM
+      // 语气（原始采样）→ 叠 ASR 文字（规则修正）→ 可选 LLM（同音字纠错 + 卡片）
       const result = analyzeVoiceSamples(voice.samples, { text });
       result.asr = asr;
       result.asrWarning = asrWarning;
-      const out = await finalizeVoiceResult(result, hasLLM() ? llmConfig : null);
+      const out = await processVoiceWithLLM(voice.samples, result, hasLLM() ? llmConfig : null);
       renderResult(out.result, out.llmError || '');
       pushHistory(out.result);
     } catch (err) {
@@ -1133,8 +1146,9 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     const asrBlock =
       isVoice && r.asr && r.asr.text
         ? `<div class="block">
-            <h4>语音识别<small>${escapeHtml(r.asr.backend || 'ASR')}${r.asr.language ? ` · ${escapeHtml(r.asr.language)}` : ''} · 自动转写</small></h4>
+            <h4>语音识别<small>${escapeHtml(r.asr.backend || 'ASR')}${r.asr.language ? ` · ${escapeHtml(r.asr.language)}` : ''} · 自动转写${r.asrCorrected ? ' · 已纠错' : ''}</small></h4>
             <p class="asr-text">${escapeHtml(r.asr.text)}</p>
+            ${r.asrCorrected && r.asrRawText ? `<p class="asr-note">同音字纠错前：${escapeHtml(r.asrRawText)}</p>` : ''}
             <p class="asr-note">识别可能有错字；不对的话，可以直接改在上面的文字框里再听一次（手填文字优先）。</p>
           </div>`
         : '';

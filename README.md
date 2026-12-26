@@ -23,6 +23,10 @@ npm start        # 等价于 node server.mjs
   1. 页面挂在 Node 服务下且本机 AI-hear 的 8790 在跑 → 走 `POST /api/asr`（faster-whisper large-v3-turbo，快且准）。
   2. 其余情况（纯静态托管、手机 WebView、或 8790 没起）→ **浏览器内 WASM Whisper**（transformers.js + onnxruntime-web，模型 `onnx-community/whisper-base` 的 q8 量化版，首次下载约 76MB（encoder 23MB + decoder_merged 53MB），之后走缓存；单线程 WASM，实测 1.6 秒中文语音约 5 秒出结果）。`public/asr-worker.mjs` 跑在模块 Worker 里，不卡页面；输出会过滤 Whisper 在静音/噪声上的固定套话和复读。
   - 模型文件经 `GET /api/hf/<repo>/<path>` 同源代理（Node 去 `hf-mirror.com` 取并缓存到 `data/models/`，只放行 `onnx-community|Xenova` 的 `whisper-tiny|base|small` 仓库）。原因：浏览器直连 hf-mirror 拉权重时，文件会 302 到 `cas-bridge.xethub.hf.co`，那一步不带 CORS 头会 `Failed to fetch`。纯静态部署没有这个代理时，worker 会自动退回直连 hf-mirror（能否成功取决于网络环境）。
+- **ASR 前处理与纠错（0.6.2 起）**：
+  - 送识别前先过 `lib/audio-prep.mjs` 的 `prepareForAsr()`：20ms 帧能量找语音段 → 裁掉首尾静音（各留 150ms）→ 把 >0.7 秒的停顿压到约 0.5 秒 → 峰值归一到 0.7（上限 +18dB）；整段静音直接不送识别。**只改送 ASR 的拷贝**，语气分析仍用原始采样（绝对音量/停顿特征不变）。
+  - 规则层同音修正 `lib/asr-fix.mjs`：`你慢吧→你忙吧`、`改天在说→改天再说`、`好把→好吧` 等保守替换，纯离线可用。
+  - 配了 LLM 且文字来自 ASR 时：`pipeline.processVoiceWithLLM()` 先调 `llm.correctAsrText()` 让模型**只纠同音字/断句**（temperature 0，输出过长/像解释就放弃），有改动则用修正后的文字重算规则卡片与语气合并，结果里带 `asrCorrected / asrRawText`，页面标「已纠错」并显示纠错前文本；纠错失败不影响后续卡片分析。
 - **LLM**：页面能访问 `/api/health` 时自动把模型调用改走本机 `POST /api/llm-chat` 代理（绕开浏览器 CORS）；纯静态/无服务时直连模型接口（对方必须允许跨域，否则卡片会提示原因并退回规则结果）。
 - 于是：**没有 Node 也能用**——把 `public/` 和 `lib/` 一起静态托管（或以后塞进手机 WebView），规则、语气、聊天记录、浏览器 ASR 全都照常；只有想用本机 8790 ASR 或绕过 CORS 时才需要 `node server.mjs`。
 
@@ -133,6 +137,8 @@ human-hear/
 │  ├─ chat.mjs           # 聊天记录：解析、逐条规则 + 上下文修正、说话人聚合、关键片段
 │  ├─ llm.mjs            # LLM 层：单句 prompt、聊天概览 prompt、chatCompletion（可换传输层）、结果合并
 │  ├─ pipeline.mjs       # 共享编排：单句 / 语气 / 聊天 + LLM 合并（服务端与浏览器都调它）
+│  ├─ audio-prep.mjs     # 送 ASR 前的静音裁剪 / 停顿压缩 / 峰值归一化（不改语气分析用的原始采样）
+│  ├─ asr-fix.mjs        # 规则层 ASR 同音字修正（离线可用）
 │  └─ asr.mjs            # Node 用：本机 ASR 客户端（PCM → WAV → 8790）
 ├─ public/
 │  ├─ index.html

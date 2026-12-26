@@ -5,10 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { pcm16ToFloat } from './lib/prosody.mjs';
 import { transcribePcm, asrStatus } from './lib/asr.mjs';
 import { chatCompletion, testLLM } from './lib/llm.mjs';
+import { prepareForAsr, floatsToPcm16 } from './lib/audio-prep.mjs';
+import { applyAsrFixes } from './lib/asr-fix.mjs';
 import {
   analyzeTextFull,
   analyzeVoiceSamples,
-  finalizeVoiceResult,
+  processVoiceWithLLM,
   analyzeChatFull,
   parseChat,
   MAX_CHAT_MESSAGES,
@@ -22,7 +24,7 @@ const NODE_MODULES_DIR = path.join(__dirname, 'node_modules');
 const MODEL_CACHE_DIR = path.join(__dirname, 'data', 'models');
 const PORT = Number(process.env.PORT) || 5183;
 const HOST = process.env.HOST || '127.0.0.1';
-const VERSION = '0.6.1';
+const VERSION = '0.6.2';
 const MAX_BODY = 256 * 1024;
 // 语音：16k 单声道 Int16，3 分钟约 5.8MB，base64 后约 7.7MB
 const MAX_VOICE_BODY = 14 * 1024 * 1024;
@@ -163,12 +165,24 @@ async function handleAnalyzeVoice(req, res) {
   const wantAsr = body.asr !== false;
   if (!text && wantAsr) {
     try {
-      // 超时跟音频时长走：90 秒起步，每秒音频再加 3 秒（最长 10 分钟）
-      const asrTimeoutMs = Math.min(600000, Math.round(90000 + duration * 3000));
-      const r = await transcribePcm(pcmBuf, { sampleRate: TARGET_RATE, timeoutMs: asrTimeoutMs });
-      asr = r;
-      if (r.text) text = r.text.slice(0, 3000);
-      else asrWarning = '没有识别出清晰的语音内容（可能是环境音、纯音乐，或说话太轻、太吵）。';
+      // 送 ASR 前：裁掉首尾静音、压缩过长停顿、峰值归一化（原始 samples 留给语气分析）
+      const prep = prepareForAsr(samples, TARGET_RATE);
+      if (prep.silent) {
+        asrWarning = '这段录音几乎全是静音（没有说话声），就不送识别了。';
+      } else {
+        // 超时跟（处理后的）音频时长走：90 秒起步，每秒再加 3 秒（最长 10 分钟）
+        const asrTimeoutMs = Math.min(600000, Math.round(90000 + prep.sec * 3000));
+        const prepPcm = Buffer.from(floatsToPcm16(prep.samples).buffer);
+        const r = await transcribePcm(prepPcm, { sampleRate: TARGET_RATE, timeoutMs: asrTimeoutMs });
+        if (r.text) {
+          const fixed = applyAsrFixes(r.text.slice(0, 3000));
+          asr = { ...r, text: fixed };
+          text = fixed;
+        } else {
+          asr = r;
+          asrWarning = '没有识别出清晰的语音内容（可能是环境音、纯音乐，或说话太轻、太吵）。';
+        }
+      }
     } catch (err) {
       asrWarning = err.message || String(err);
     }
@@ -179,7 +193,7 @@ async function handleAnalyzeVoice(req, res) {
   result.asrWarning = asrWarning;
 
   const cfg = body.llm && typeof body.llm === 'object' ? body.llm : null;
-  const out = await finalizeVoiceResult(result, cfg);
+  const out = await processVoiceWithLLM(samples, result, cfg);
   sendJson(res, 200, { ok: true, result: out.result, llmError: out.llmError });
 }
 
