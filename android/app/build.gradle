@@ -13,14 +13,22 @@ android {
     defaultConfig {
         applicationId "com.asirpt.humanhear"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 3
-        versionName "0.6.2"
+        versionCode 4
+        versionName "0.7.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            // sherpa-onnx 原生库只打 arm64-v8a，APK 小很多；SenseVoice 模型也只有这一份
+            abiFilters 'arm64-v8a'
+        }
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
-             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770ce7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
+    }
+    androidResources {
+        // SenseVoice 的 onnx 不压缩存储，让 sherpa-onnx 直接从 APK assets 读取，避免解压 228MB
+        noCompress += ['onnx']
     }
     buildTypes {
         release {
@@ -32,6 +40,7 @@ android {
 
 dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation files('libs/sherpa-onnx-2.0.4.aar')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"

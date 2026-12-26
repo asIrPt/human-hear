@@ -138,6 +138,18 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     }
   }
 
+  function getSenseVoicePlugin() {
+    try {
+      return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SenseVoice) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function stripAsrTag(s) {
+    return String(s || '').replace(/[<|>]/g, '').trim();
+  }
+
   // ── 存取配置 ────────────────────────────────────────────────
   function loadLLM() {
     try {
@@ -736,8 +748,43 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     }
   }
 
-  // ASR：页面挂在 Node 服务下且本机 8790 就绪时走它（快、准）；否则用浏览器本地 Whisper（WASM）
+  // ASR 优先级：
+  //  App（原生 Capacitor）：SenseVoice（sherpa-onnx，离线）
+  //  网页：挂着 Node 服务且本机 8790 就绪 → 本机 Whisper large-v3-turbo；否则浏览器内 Whisper（WASM）
   async function runAsr(samples) {
+    if (isNativeApp()) {
+      const sv = getSenseVoicePlugin();
+      if (sv && typeof sv.transcribe === 'function') {
+        try {
+          asrStatus.className = 'asr-status';
+          asrStatus.textContent = 'App 内置 ASR：SenseVoice 识别中…';
+          const t0 = performance.now();
+          const res = await sv.transcribe({ audio: encodePcm16Base64(samples) });
+          const text = String((res && res.text) || '').trim();
+          const ms = Number(res && res.elapsedMs) || Math.round(performance.now() - t0);
+          asrStatus.textContent = `App 内置 ASR 已就绪 · SenseVoice-small（sherpa-onnx，离线，${ms}ms）`;
+          asrStatus.className = 'asr-status ok';
+          return {
+            ok: true,
+            asr: {
+              text,
+              language: stripAsrTag(res && res.lang) || 'zh',
+              backend: 'sherpa-onnx · SenseVoice',
+              model: 'SenseVoice-small (int8)',
+              emotion: stripAsrTag(res && res.emotion),
+              event: stripAsrTag(res && res.event),
+              segments: [],
+            },
+            text,
+          };
+        } catch (err) {
+          const msg = (err && err.message) || String(err);
+          asrStatus.textContent = `SenseVoice 不可用：${msg}`;
+          asrStatus.className = 'asr-status err';
+          return { ok: false, error: `SenseVoice 识别失败：${msg}` };
+        }
+      }
+    }
     if (serverMode && serverAsrReady) {
       try {
         const resp = await fetch('/api/asr', {
@@ -1434,6 +1481,26 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
   async function refreshAsrStatus() {
     if (!serverMode) {
       if (isNativeApp()) {
+        const sv = getSenseVoicePlugin();
+        if (sv && typeof sv.status === 'function') {
+          try {
+            const st = await sv.status();
+            if (st && st.available !== false) {
+              if (st.state === 'ready') {
+                asrStatus.textContent = 'App 内置 ASR 已就绪 · SenseVoice-small（sherpa-onnx，离线）';
+                asrStatus.className = 'asr-status ok';
+              } else if (st.state === 'error' && st.error) {
+                asrStatus.textContent = `SenseVoice 初始化失败：${st.error}`;
+                asrStatus.className = 'asr-status err';
+              } else {
+                asrStatus.textContent = 'App 内置 ASR：SenseVoice-small（sherpa-onnx，离线；首次识别时加载模型）';
+                asrStatus.className = 'asr-status';
+              }
+              return;
+            }
+          } catch {}
+        }
+        // 没带 SenseVoice 插件的原生壳：退回包内 Whisper（若打包了）
         asrStatus.textContent = isBrowserAsrLoaded()
           ? 'App 内置 ASR 已就绪 · whisper-base（离线）'
           : 'App 内置 ASR：whisper-base 模型已打包在应用里，首次识别时加载（完全离线）';

@@ -35,7 +35,13 @@ npm start        # 等价于 node server.mjs
 `android/` 是 Capacitor 原生工程，APK 完全独立运行、**不需要电脑或 Node 服务**：
 
 - **分析全在 WebView 里跑**：规则、语气、聊天记录与网页版同一套 `lib/*.mjs`（`scripts/build-web.mjs` 把 `public + lib + vendor(transformers/ort) + models` 组装进 `dist/`，`cap sync` 再拷到 `android/app/src/main/assets/public`）。
-- **ASR 离线内置**：`onnx-community/whisper-base` q8 模型（约 76MB）直接打进 APK（`dist/models/…`），worker 收到 `modelHost=origin+'/models/'` 后同源加载、不发任何网络请求。
+- **ASR 离线内置：sherpa-onnx + SenseVoice-small（0.7.0 起）**
+  - App 里不再用浏览器内的 Whisper WASM，换成原生插件 `SenseVoicePlugin.java`（`window.Capacitor.Plugins.SenseVoice`）：调 `sherpa-onnx-2.0.4.aar` 的 `OfflineRecognizer` + `OfflineSenseVoiceModelConfig`（`language=zh`、`useInverseTextNormalization=true`、`greedy_search`、CPU 2 线程），模型是 `model.int8.onnx`（228MB）+ `tokens.txt`，以 assets 路径 `public/models/sense-voice/…` 读取。
+  - 模型在 APK 里**不压缩存储**（`androidResources.noCompress += ['onnx']`），sherpa-onnx 直接从 APK assets 读；首次识别时懒加载（加载耗时会计入返回的 `elapsedMs`），识别在单线程后台线程池里跑。
+  - `transcribe({ audio: base64(Int16LE mono 16k) }) → { text, lang, emotion, event, elapsedMs }`；`status() → { available, state: idle|loading|ready|error, error }`。页面处理顺序不变：VAD 前处理 → SenseVoice → 规则同音修正 → 可选 LLM 纠错/卡片；提示卡会显示 `sherpa-onnx · SenseVoice` 来源以及情绪/事件标签。
+  - 为压体积：原生库只保留 `arm64-v8a`（`abiFilters`），APK 不再带 Whisper 模型与 transformers/ort 的 wasm（`scripts/build-web.mjs --app` 只装 `public + lib + models/sense-voice`），APK 约 **268MB**。
+  - 本机实测（Node 版 sherpa-onnx 2.0.4 + 同一份 int8 模型）：官方 5.59s 中文测试音频 710ms、PowerShell TTS「没事，你忙吧。」329ms，转写文本正确。
+  - Web / 纯静态 / 桌面端不变：仍用 8790 large-v3-turbo 或浏览器内 Whisper WASM。
 - **LLM**：App 内用 `CapacitorHttp.post` 原生请求（绕开 WebView CORS），设置里照常填 baseUrl / apiKey / model。
 - **原生系统音录制** `android/app/src/main/java/com/asirpt/humanhear/SystemAudioPlugin.java` + `SystemAudioService.java`：
   - `window.Capacitor.Plugins.SystemAudio`：`isSupported()` / `start()` / `stop()`；`start()` 先申请 `RECORD_AUDIO`，再弹系统 `MediaProjection` 授权 → 前台服务（`foregroundServiceType="mediaProjection"` + 通知）→ `AudioPlaybackCaptureConfiguration`（USAGE_MEDIA / USAGE_GAME / USAGE_UNKNOWN）+ `AudioRecord` 16k 单声道 PCM16，缓存到内存（上限 3 分钟）。
@@ -46,14 +52,16 @@ npm start        # 等价于 node server.mjs
 - **0.6.1 修复**：`AndroidManifest.xml` 补上 `MODIFY_AUDIO_SETTINGS`。Capacitor 的 `BridgeWebChromeClient` 在 WebView 用麦克风时会同时请求 `RECORD_AUDIO` 与 `MODIFY_AUDIO_SETTINGS`，且要求**全部**授予才放行；不声明后者会被 Android 直接判定为拒绝，导致「授权了录音权限，App 里点『录一段』仍报麦克风被拒绝」。`SystemAudioService` 的前台服务启动也移进 try/catch，异常直接回传给页面而不是静默超时。
 - **构建**（本机已验证）：需要 JDK 17+（本机 JDK 25 可用）、Android SDK（`platform-tools`、`platforms;android-37.0`、`build-tools;37.0.0`，`android/local.properties` 写 `sdk.dir`）。
   ```powershell
-  npm run build:web
+  node scripts/fetch-native-assets.mjs   # 首次：下载 sherpa-onnx-2.0.4.aar → android/app/libs/，SenseVoice 模型 → data/models/sherpa/sense-voice/
+  npm run build:app:web                  # = node scripts/build-web.mjs --app，组装 App 用 dist（SenseVoice only）
   npx cap sync android
   $env:JAVA_HOME='<你的 JDK 目录>'; $env:ANDROID_HOME='<你的 Android SDK 目录>'
   cd android; .\gradlew.bat assembleDebug
-  # 产物：android/app/build/outputs/apk/debug/app-debug.apk（debug 签名，约 81MB）
+  # 产物：android/app/build/outputs/apk/debug/app-debug.apk（debug 签名，约 268MB，仅 arm64-v8a）
   ```
+  不想重新打 App 时网页版仍用 `npm run build:web`（Whisper + vendor）做静态包/无头测试。
   若 Maven Central 拉依赖不稳，可在 `GRADLE_USER_HOME/init.d/` 放一个把 `repo.maven.apache.org`/`dl.google.com` 重写到 `maven.aliyun.com` 的 init 脚本（本机构建时用过）。
-- **未覆盖**：iOS 工程、APK 上真机的系统音捕获实测（本机无 USB 设备，只验证了编译 + WebView 层用注入的 Capacitor mock 走通全链路）。
+- **未覆盖**：iOS 工程、APK 上真机的系统音捕获与 SenseVoice 原生解码实测（本机无 USB 设备；已用 Node 版 sherpa-onnx 2.0.4 + 同一份模型验证识别效果，并用注入的 Capacitor mock 在无头 Chrome 里走通 SenseVoice→规则→LLM 全链路与编译打包）。
 
 ## 输入
 
@@ -146,9 +154,10 @@ human-hear/
 │  ├─ app.js             # ES module：输入、语音解码与录音、结果渲染；直接调 lib/pipeline.mjs
 │  ├─ asr-browser.mjs    # 浏览器端 ASR 主线程封装
 │  └─ asr-worker.mjs     # 模块 Worker：transformers.js + onnxruntime-web(wasm) 跑 Whisper
-├─ scripts/build-web.mjs # 组装 dist/（public + lib + vendor + Whisper 模型），供 Capacitor 使用
+├─ scripts/build-web.mjs # 组装 dist/：默认网页版（Whisper+vendor）；--app 为 App 版（仅 SenseVoice）
+├─ scripts/fetch-native-assets.mjs # 下载 AAR 与 SenseVoice int8 模型（大文件，不入 git）
 ├─ capacitor.config.json # Capacitor 配置（appId com.asirpt.humanhear，webDir dist）
-├─ android/              # Capacitor Android 工程（含 SystemAudio 原生插件与前台服务）
+├─ android/              # Capacitor Android 工程（含 SystemAudio 系统音插件、SenseVoicePlugin 端侧 ASR）
 ├─ node_modules/         # /vendor 静态文件与 Capacitor 依赖（不进 git）
 └─ package.json
 ```

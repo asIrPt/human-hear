@@ -1,6 +1,6 @@
 {
   "name": "human-hear",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "居心“可”测（human-hear）：纯前端分析（文字 + 语气 + 聊天记录 ≤200 条），规则打底 + LLM 可选增强，ASR 可用本机 Whisper 或浏览器内 WASM Whisper；含 Capacitor Android App 与原生系统音录制插件",
   "type": "module",
   "private": true,
@@ -8,6 +8,8 @@
     "start": "node server.mjs",
     "dev": "node server.mjs",
     "build:web": "node scripts/build-web.mjs",
+    "build:app:web": "node scripts/build-web.mjs --app",
+    "assets:native": "node scripts/fetch-native-assets.mjs",
     "cap:sync": "cap sync android"
   },
   "engines": {
