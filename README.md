@@ -23,6 +23,7 @@ npm start        # 等价于 node server.mjs
   1. 页面挂在 Node 服务下且本机 AI-hear 的 8790 在跑 → 走 `POST /api/asr`（faster-whisper large-v3-turbo，快且准）。
   2. 其余情况（纯静态托管、手机 WebView、或 8790 没起）→ **浏览器内 WASM Whisper**（transformers.js + onnxruntime-web，模型 `onnx-community/whisper-base` 的 q8 量化版，首次下载约 76MB（encoder 23MB + decoder_merged 53MB），之后走缓存；单线程 WASM，实测 1.6 秒中文语音约 5 秒出结果）。`public/asr-worker.mjs` 跑在模块 Worker 里，不卡页面；输出会过滤 Whisper 在静音/噪声上的固定套话和复读。
   - 模型文件经 `GET /api/hf/<repo>/<path>` 同源代理（Node 去 `hf-mirror.com` 取并缓存到 `data/models/`，只放行 `onnx-community|Xenova` 的 `whisper-tiny|base|small` 仓库）。原因：浏览器直连 hf-mirror 拉权重时，文件会 302 到 `cas-bridge.xethub.hf.co`，那一步不带 CORS 头会 `Failed to fetch`。纯静态部署没有这个代理时，worker 会自动退回直连 hf-mirror（能否成功取决于网络环境）。
+- **网页版语音识别走本地模型（0.7.1 起）**：`runBrowserAsr()` 先 `HEAD /models/onnx-community/whisper-base/config.json` 探测；站点自带 `dist/models` 时直接同源加载（完全离线，不再依赖 hf-mirror），没带才退回 `/api/hf` 代理或 hf-mirror 下载。`refreshAsrStatus()` 的状态文案也据此区分“已随站点打包”与“首次下载”。实测：纯静态服务器下 `Capacitor` 不存在 → 录一段 → 本机 whisper WASM 识别成功、0 控制台报错；`server.mjs` 模式（8790 未开）同样可用。
 - **ASR 前处理与纠错（0.6.2 起）**：
   - 送识别前先过 `lib/audio-prep.mjs` 的 `prepareForAsr()`：20ms 帧能量找语音段 → 裁掉首尾静音（各留 150ms）→ 把 >0.7 秒的停顿压到约 0.5 秒 → 峰值归一到 0.7（上限 +18dB）；整段静音直接不送识别。**只改送 ASR 的拷贝**，语气分析仍用原始采样（绝对音量/停顿特征不变）。
   - 规则层同音修正 `lib/asr-fix.mjs`：`你慢吧→你忙吧`、`改天在说→改天再说`、`好把→好吧` 等保守替换，纯离线可用。

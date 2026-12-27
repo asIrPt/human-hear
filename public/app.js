@@ -150,6 +150,17 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     return String(s || '').replace(/[<|>]/g, '').trim();
   }
 
+  // 站点自己带了打包的 whisper-base（dist/models/onnx-community/whisper-base/）时优先同源加载，完全离线、不依赖 hf-mirror；
+  // 没带再走 /api/hf 代理或 hf-mirror 下载。
+  async function probeLocalWhisper() {
+    try {
+      const r = await fetch(`${location.origin}/models/onnx-community/whisper-base/config.json`, { method: 'HEAD' });
+      return r.ok;
+    } catch {
+      return false;
+    }
+  }
+
   // ── 存取配置 ────────────────────────────────────────────────
   function loadLLM() {
     try {
@@ -807,25 +818,26 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     asrStatus.textContent = '浏览器本地 ASR：准备中…';
     try {
       const nativeNow = isNativeApp();
+      // App 包内自带模型；网页版只要站点下也有 dist/models 就同源加载（全离线），否则才联网下载
+      const localNow = nativeNow || (await probeLocalWhisper());
+      const label = nativeNow ? 'App 内置 ASR' : '浏览器本地 ASR';
       const text = await transcribeInBrowser(samples, {
         model: 'onnx-community/whisper-base',
         language: 'zh',
-        // App 包内自带模型（dist/models），同源加载、完全离线；网页版留空走 /api/hf 或 hf-mirror
-        modelHost: nativeNow ? `${location.origin}/models/` : undefined,
-        modelTemplate: nativeNow ? '{model}/' : undefined,
+        modelHost: localNow ? `${location.origin}/models/` : undefined,
+        modelTemplate: localNow ? '{model}/' : undefined,
         onProgress: (p) => {
-          const label = nativeNow ? 'App 内置 ASR' : '浏览器本地 ASR';
           if (p.status === 'progress' && p.total) {
             const pct = Math.min(100, Math.round((p.loaded / p.total) * 100));
-            asrStatus.textContent = nativeNow
-              ? `${label}：加载内置模型 ${p.file || ''} ${pct}%`
+            asrStatus.textContent = localNow
+              ? `${label}：加载${nativeNow ? '内置' : '本地'}模型 ${p.file || ''} ${pct}%`
               : `${label}：下载模型 ${p.file || ''} ${pct}%（首次约 80MB，之后走缓存）`;
           } else if (p.status === 'initiate' || p.status === 'download') {
             asrStatus.textContent = `${label}：加载模型 ${p.file || ''}`;
           }
         },
       });
-      asrStatus.textContent = nativeNow ? 'App 内置 ASR 已就绪 · whisper-base（离线）' : '浏览器本地 ASR 已就绪 · whisper-base（离线）';
+      asrStatus.textContent = localNow ? `${label} 已就绪 · whisper-base（离线）` : '浏览器本地 ASR 已就绪 · whisper-base（离线）';
       asrStatus.className = 'asr-status ok';
       return {
         ok: true,
@@ -1507,10 +1519,16 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
         asrStatus.className = isBrowserAsrLoaded() ? 'asr-status ok' : 'asr-status';
         return;
       }
-      asrStatus.textContent = isBrowserAsrLoaded()
-        ? '浏览器本地 ASR 已就绪 · whisper-base（离线）'
-        : '浏览器本地 ASR：首次使用会下载 whisper-base 模型（约 80MB，来自 hf-mirror），之后可离线使用';
-      asrStatus.className = isBrowserAsrLoaded() ? 'asr-status ok' : 'asr-status';
+      if (isBrowserAsrLoaded()) {
+        asrStatus.textContent = '浏览器本地 ASR 已就绪 · whisper-base（离线）';
+        asrStatus.className = 'asr-status ok';
+      } else if (await probeLocalWhisper()) {
+        asrStatus.textContent = '浏览器本地 ASR：whisper-base 模型已随站点打包（约 77MB，首次识别时加载），全离线';
+        asrStatus.className = 'asr-status';
+      } else {
+        asrStatus.textContent = '浏览器本地 ASR：首次使用会下载 whisper-base 模型（约 80MB，来自 hf-mirror），之后可离线使用';
+        asrStatus.className = 'asr-status';
+      }
       return;
     }
     try {
@@ -1522,7 +1540,7 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
         asrStatus.textContent = `ASR 已就绪 · ${a.backend || 'whisper'}${a.model ? ` · ${a.model}` : ''}`;
         asrStatus.className = 'asr-status ok';
       } else {
-        asrStatus.textContent = `本机 ASR 未就绪（${a.error || '未检测到服务'}）：文字留空时会改用浏览器本地 Whisper（首次下载约 80MB）`;
+        asrStatus.textContent = `本机 ASR 未就绪（${a.error || '未检测到服务'}）：文字留空时会改用浏览器本地 Whisper（优先用站点自带的 whisper-base，没有才联网下载）`;
         asrStatus.className = 'asr-status err';
       }
     } catch {
