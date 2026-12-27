@@ -110,6 +110,27 @@ npm start        # 等价于 node server.mjs
 - 音量渐弱 / 渐强 → 底气不足、退让 / 情绪升级、施压
 - 有加重音 → 被加重的片段是对方真正在意的重点
 
+## 多人对话录音（说话人分离 · 0.8.0）
+
+单句语音模式假设整段录音是一个人；要分析「一段录音里有两个人及以上」的对话，勾选语音面板里的 **「多人对话录音：自动区分说话人」**（`#multiToggle`）：
+
+```
+录音/上传 → 说话人分离（diarization）→ 逐段转写（带起止时间）
+          → 每位说话人：只拼他自己的片段，单独测语气 + 规则提示卡（有 LLM 再逐人精修）
+          → 整体互动（LLM）：关系氛围 / 谁主导谁回避 / 怎么接话（和聊天模式共用 chatOverview 提示词）
+```
+
+- **能力来源**：
+  - 服务端（`http://127.0.0.1:5183`）：`lib/sherpa-node.mjs` 用 npm `sherpa-onnx@2.0.4`（WASM 内核，单线程）加载 SenseVoice + pyannote segmentation-3 + 3D-Speaker campplus(zh-cn) 声纹；`POST /api/diarize` 返回逐段转写 + 每位说话人的规则/LLM 卡片 + 互动概览。
+  - App（0.8.0+）：`SenseVoicePlugin.diarize({ audio, numSpeakers })` 调 AAR 里的 `OfflineSpeakerDiarization` 做分离+逐段 SenseVoice 转写（assets 里多打包 `diarization/pyannote-segmentation-3-0.onnx` 5.7MB + `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` 27MB，APK 约 301MB）；逐人语气/规则/LLM 卡片与互动概览由页面 `buildMultiResult()` 在本地算（与单句模式同一套内核算），原生只返回原始片段。
+  - 纯静态网页：不支持（选项自动禁用并提示用 Node 服务或 App）。
+- **参数**：`numSpeakers` 不传/0 = 自动判断人数（`-1`）；可传 1–8 指定人数；聚类阈值 0.5；`minDurationOn 0.3s / minDurationOff 0.5s`；相邻同说话人且间隔 <0.35s 的片段合并；空文本 / <0.1s 片段丢弃；说话人按首次出现顺序编号（说话人1、说话人2…，**不代表真实身份**）。
+- **本机实测**（Node 版 sherpa-onnx + 同一份模型）：
+  - `1-two-speakers-en.wav`（16s）：分离出 2 人 4 段，分离+转写约 3.2s；
+  - `0-four-speakers-zh.wav`（56.86s）：分离出 4 人 10 段，中文转写全部正确（“这是一个测试说话人日志的音频…”等），约 14–17s；
+  - 无头 Chrome 走 server 模式：上传 16s wav → 页面显示「多人对话录音分析 · 2 位说话人 · 4 段语音」+ 两位说话人卡片 + 时间轴；配 mock LLM 后出现「整体互动」概览与逐人「LLM 精判」；App 原生 mock（`diarize`）同一套页面逻辑通过，控制台 0 报错。
+- **限制**：仅凭声音只能区分“说话人几”，不知道真实身份；抢话/重叠说话/背景电视声/方言/极短语气词归属会不稳；3 人以上精度下降；单段上限 3 分钟，每位说话人最多取 120 秒音频测语气；WASM 版服务端比原生慢（约 1/4–1/3 实时）。
+
 ## 两种分析模式
 
 | 模式 | 怎么开启 | 说明 |
@@ -148,6 +169,7 @@ human-hear/
 │  ├─ pipeline.mjs       # 共享编排：单句 / 语气 / 聊天 + LLM 合并（服务端与浏览器都调它）
 │  ├─ audio-prep.mjs     # 送 ASR 前的静音裁剪 / 停顿压缩 / 峰值归一化（不改语气分析用的原始采样）
 │  ├─ asr-fix.mjs        # 规则层 ASR 同音字修正（离线可用）
+│  ├─ sherpa-node.mjs    # 服务端本机 SenseVoice 转写 + 说话人分离（Node 版 sherpa-onnx；/api/asr 回退与 /api/diarize 用它）
 │  └─ asr.mjs            # Node 用：本机 ASR 客户端（PCM → WAV → 8790）
 ├─ public/
 │  ├─ index.html
@@ -195,9 +217,12 @@ human-hear/
 - `POST /api/analyze-chat` `{ raw, llm? }` → `{ ok, result }`
   - `result`: `{ mode:'chat', source, count, speakersCount, messages[], speakers[], highlights[], overview?, llmError }`
   - 解析失败 / 超过 200 条返回 400 与原因；`llm` 存在时自动走「精判 + 概览」，失败只记在 `llmError`，结果仍是规则版
-- `POST /api/asr` `{ audio: base64(Int16LE mono 16k) }` → `{ ok, asr: { text, language, segments, backend } }` 或 `{ ok:false, error }`（本机 8790 的薄代理，页面优先用它，失败退回浏览器本地 Whisper）
+- `POST /api/asr` `{ audio: base64(Int16LE mono 16k) }` → `{ ok, asr: { text, language, segments, backend } }` 或 `{ ok:false, error }`（优先走本机 8790 Whisper；8790 没开时自动改用本机 `sherpa-onnx` + SenseVoice，返回 `backend: 'sherpa-onnx · SenseVoice (server)'`；都不可用才报错）
+- `POST /api/diarize` `{ audio: base64(Int16LE mono 16k), numSpeakers?, threshold?, llm? }` → `{ ok, result, llmError }`
+  - `result`: `{ kind:'multi', durationSec, speakerCount, segmentCount, segments:[{start,end,speaker,text,emotion,event}], speakers:[{id,label,segmentCount,totalSec,text,result,llmError}], overview?, backend, elapsedMs }`
+  - 音频 1.5–180 秒；分离/转写用本机 sherpa-onnx（模型缺失时返回 `{ ok:false, error }` 说明缺什么）
 - `POST /api/llm-chat` `{ llm, system, user, temperature?, timeoutMs?, maxTokens? }` → `{ ok, content }` 或 `{ ok:false, error }`（本机 LLM 代理，绕开浏览器 CORS）
-- `GET /api/asr-status` → `{ ok, asr: { ok, backend, model, device, error } }`
+- `GET /api/asr-status` → `{ ok, asr: { ok, backend, model, error?, source: 'whisper-8790'|'sensevoice-local'|'' }, diarization: { ok, model, error, ready } }`
 - `GET /api/hf/<repo>/<path>` → 浏览器内 Whisper 的模型文件代理（只放行 `onnx-community|Xenova` 的 `whisper-tiny|base|small`，缓存到 `data/models/`）
 - 静态：`GET /lib/<name>.mjs`（分析内核）、`GET /vendor/transformers/*`、`GET /vendor/ort/*`（来自 node_modules，供浏览器内 Whisper 使用）
 - `POST /api/test-llm` `{ llm }` → `{ ok, model, reply }` 或 `{ ok: false, error }`

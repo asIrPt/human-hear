@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pcm16ToFloat } from './lib/prosody.mjs';
 import { transcribePcm, asrStatus } from './lib/asr.mjs';
-import { chatCompletion, testLLM } from './lib/llm.mjs';
+import { sherpaStatus, senseVoiceTranscribe, diarizeAndRecognize } from './lib/sherpa-node.mjs';
+import { chatCompletion, testLLM, chatOverview } from './lib/llm.mjs';
 import { prepareForAsr, floatsToPcm16 } from './lib/audio-prep.mjs';
 import { applyAsrFixes } from './lib/asr-fix.mjs';
 import {
@@ -24,7 +25,7 @@ const NODE_MODULES_DIR = path.join(__dirname, 'node_modules');
 const MODEL_CACHE_DIR = path.join(__dirname, 'data', 'models');
 const PORT = Number(process.env.PORT) || 5183;
 const HOST = process.env.HOST || '127.0.0.1';
-const VERSION = '0.7.1';
+const VERSION = '0.8.0';
 const MAX_BODY = 256 * 1024;
 // 语音：16k 单声道 Int16，3 分钟约 5.8MB，base64 后约 7.7MB
 const MAX_VOICE_BODY = 14 * 1024 * 1024;
@@ -318,12 +319,205 @@ async function handleAsr(req, res) {
     return;
   }
   try {
+    // 优先 8790（large-v3-turbo）；没开就用本机 sherpa-onnx + SenseVoice（与 App 同款模型）
+    const base = await asrStatus();
+    if (!base.ok) {
+      const sv = sherpaStatus();
+      if (sv.sensevoice.ok) {
+        const r = senseVoiceTranscribe(pcmBufToFloat(pcmBuf));
+        sendJson(res, 200, { ok: true, asr: r });
+        return;
+      }
+      throw new Error(base.error || sv.sensevoice.error || '本机 ASR 未就绪');
+    }
     const timeoutMs = Math.min(600000, Math.round(90000 + duration * 3000));
     const r = await transcribePcm(pcmBuf, { sampleRate: TARGET_RATE, timeoutMs });
     sendJson(res, 200, { ok: true, asr: r });
   } catch (err) {
     sendJson(res, 200, { ok: false, error: err.message || String(err) });
   }
+}
+
+// ASR 状态聚合：8790 优先，退回本机 sherpa-onnx SenseVoice；附带说话人分离是否可用
+async function handleAsrStatus(res) {
+  const base = await asrStatus();
+  const sv = sherpaStatus();
+  const localOk = sv.sensevoice.ok;
+  const ok = Boolean(base.ok || localOk);
+  sendJson(res, 200, {
+    ok: true,
+    asr: {
+      ok,
+      backend: base.ok ? base.backend || 'whisper' : localOk ? 'sherpa-onnx' : base.backend || '',
+      model: base.ok ? base.model || '' : localOk ? sv.sensevoice.model : '',
+      error: ok ? undefined : base.error || sv.sensevoice.error || '本机 ASR 未就绪',
+      source: base.ok ? 'whisper-8790' : localOk ? 'sensevoice-local' : '',
+    },
+    diarization: sv.diarization,
+  });
+}
+
+// 多人对话录音：说话人分离 + 逐段转写 + 每位说话人的语气/规则卡（有 LLM 再精修）+ 整体互动概览（LLM）
+async function handleDiarize(req, res) {
+  const body = await readBody(req, MAX_VOICE_BODY);
+  const b64 = typeof body.audio === 'string' ? body.audio : '';
+  if (!b64) {
+    sendJson(res, 400, { ok: false, error: '缺少音频数据' });
+    return;
+  }
+  let pcmBuf;
+  try {
+    pcmBuf = Buffer.from(b64, 'base64');
+  } catch {
+    sendJson(res, 400, { ok: false, error: '音频数据不是合法的 base64' });
+    return;
+  }
+  const samples = pcmBufToFloat(pcmBuf);
+  const duration = samples.length / TARGET_RATE;
+  if (duration < 1.5) {
+    sendJson(res, 400, { ok: false, error: '多人对话录音太短了（至少 1.5 秒）' });
+    return;
+  }
+  if (duration > 180) {
+    sendJson(res, 400, { ok: false, error: '音频太长了，先控制在 3 分钟以内' });
+    return;
+  }
+  const st = sherpaStatus().diarization;
+  if (!st.ok) {
+    sendJson(res, 200, { ok: false, error: `说话人分离不可用：${st.error}` });
+    return;
+  }
+
+  let diar;
+  try {
+    // 不传 / 传 0 → 自动判断人数（-1）；传 1–8 则按指定人数聚类
+    const numSpeakers =
+      Number.isInteger(body.numSpeakers) && body.numSpeakers >= 1 ? Math.min(8, body.numSpeakers) : -1;
+    const threshold = typeof body.threshold === 'number' && body.threshold > 0 && body.threshold < 1 ? body.threshold : 0.5;
+    diar = diarizeAndRecognize(samples, { numSpeakers, threshold });
+  } catch (err) {
+    sendJson(res, 200, { ok: false, error: `说话人分离失败：${err.message || err}` });
+    return;
+  }
+  if (!diar.segments.length) {
+    sendJson(res, 200, { ok: false, error: '没有识别到带文字的语音段（可能全是静音、音乐或噪声）' });
+    return;
+  }
+
+  const cfg = body.llm && typeof body.llm === 'object' ? body.llm : null;
+  const bySpeaker = new Map();
+  for (const seg of diar.segments) {
+    if (!bySpeaker.has(seg.speaker)) bySpeaker.set(seg.speaker, []);
+    bySpeaker.get(seg.speaker).push(seg);
+  }
+
+  // 每位说话人：把他的片段拼成一条语音（最多 120 秒）单独测语气 + 规则卡；有 LLM 时并行精修
+  const speakers = await Promise.all(
+    [...bySpeaker.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(async ([id, segs]) => {
+        const maxSamples = 120 * TARGET_RATE;
+        const pieces = [];
+        let total = 0;
+        for (const seg of segs) {
+          let a = Math.max(0, Math.floor(seg.start * TARGET_RATE));
+          let b = Math.min(samples.length, Math.ceil(seg.end * TARGET_RATE));
+          if (b - a < 160) continue; // 忽略 <10ms 的碎片
+          if (total + (b - a) > maxSamples) {
+            b = a + (maxSamples - total);
+            if (b - a < 160) break;
+          }
+          pieces.push(samples.subarray(a, b));
+          total += b - a;
+        }
+        const gap = Math.round(0.12 * TARGET_RATE);
+        const spkSamples = new Float32Array(total + gap * Math.max(0, pieces.length - 1));
+        let off = 0;
+        pieces.forEach((p, i) => {
+          spkSamples.set(p, off);
+          off += p.length;
+          if (i < pieces.length - 1) off += gap; // Float32Array 初始为 0，就是一小段静音
+        });
+
+        const text = segs.map((s) => s.text).join('');
+        const ruleResult = analyzeVoiceSamples(spkSamples, { text });
+        ruleResult.asr = { text, language: 'zh', backend: 'sherpa-onnx · SenseVoice', model: 'SenseVoice-small (int8)', segments: [], emotion: segs[0].emotion || '', event: segs[0].event || '' };
+        let result = ruleResult;
+        let llmError = '';
+        if (cfg) {
+          const out = await processVoiceWithLLM(spkSamples, ruleResult, cfg);
+          result = out.result;
+          llmError = out.llmError || '';
+        }
+        const totalSec = segs.reduce((n, s) => n + Math.max(0, s.end - s.start), 0);
+        return {
+          id,
+          label: `说话人${id + 1}`,
+          segmentCount: segs.length,
+          totalSec: Number(totalSec.toFixed(2)),
+          text,
+          result,
+          llmError,
+        };
+      })
+  );
+
+  // 整体互动：配了 LLM 就把带说话人的对话交给聊天概览
+  let overview = null;
+  let overviewError = '';
+  if (cfg) {
+    try {
+      const messages = diar.segments.map((s, i) => ({
+        i,
+        sender: `说话人${s.speaker + 1}`,
+        time: formatClock(s.start),
+        text: s.text,
+      }));
+      overview = await chatOverview(messages, cfg);
+    } catch (err) {
+      overviewError = err.message || String(err);
+    }
+  }
+
+  const llmErrors = [];
+  for (const s of speakers) if (s.llmError) { llmErrors.push(s.llmError); break; }
+  if (overviewError) llmErrors.push(overviewError);
+
+  sendJson(res, 200, {
+    ok: true,
+    result: {
+      kind: 'multi',
+      durationSec: diar.durationSec,
+      speakerCount: diar.speakerCount,
+      segmentCount: diar.segments.length,
+      segments: diar.segments.map((s) => ({
+        start: s.start,
+        end: s.end,
+        speaker: s.speaker + 1,
+        text: s.text,
+        emotion: s.emotion,
+        event: s.event,
+      })),
+      speakers,
+      overview,
+      backend: 'sherpa-onnx · SenseVoice + pyannote + campplus',
+      elapsedMs: diar.elapsedMs,
+    },
+    llmError: llmErrors.join('；'),
+  });
+}
+
+function formatClock(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+// Int16LE PCM 字节 → Float32 采样（-1..1）
+function pcmBufToFloat(buf) {
+  const n = Math.floor(buf.length / 2);
+  const i16 = new Int16Array(n);
+  for (let i = 0; i < n; i++) i16[i] = buf.readInt16LE(i * 2);
+  return pcm16ToFloat(i16);
 }
 
 // 本机 LLM 代理：浏览器页面直连模型接口会被 CORS 拦，跑在本机服务下时改走这里
@@ -433,7 +627,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && pathname === '/api/asr-status') {
-      sendJson(res, 200, { ok: true, asr: await asrStatus() });
+      await handleAsrStatus(res);
       return;
     }
     if (req.method === 'POST' && pathname === '/api/analyze') {
@@ -450,6 +644,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && pathname === '/api/asr') {
       await handleAsr(req, res);
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/api/diarize') {
+      await handleDiarize(req, res);
       return;
     }
     if (req.method === 'POST' && pathname === '/api/llm-chat') {

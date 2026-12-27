@@ -1,6 +1,6 @@
 {
   "name": "human-hear",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "居心“可”测（human-hear）：纯前端分析（文字 + 语气 + 聊天记录 ≤200 条），规则打底 + LLM 可选增强，ASR 可用本机 Whisper 或浏览器内 WASM Whisper；含 Capacitor Android App 与原生系统音录制插件",
   "type": "module",
   "private": true,
@@ -19,6 +19,7 @@
     "@capacitor/android": "^9.2.1",
     "@capacitor/cli": "^9.2.1",
     "@capacitor/core": "^9.2.1",
-    "@huggingface/transformers": "^4.3.2"
+    "@huggingface/transformers": "^4.3.2",
+    "sherpa-onnx": "^2.0.4"
   }
 }

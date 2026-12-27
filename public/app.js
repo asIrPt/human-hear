@@ -6,7 +6,7 @@ import {
   parseChat,
   MAX_CHAT_MESSAGES,
 } from '/lib/pipeline.mjs';
-import { setLLMTransport, testLLM } from '/lib/llm.mjs';
+import { setLLMTransport, testLLM, chatOverview } from '/lib/llm.mjs';
 import { prepareForAsr } from '/lib/audio-prep.mjs';
 import { applyAsrFixes } from '/lib/asr-fix.mjs';
 import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
@@ -39,6 +39,8 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
   const inputHint = $('inputHint');
   const asrToggle = $('asrToggle');
   const asrStatus = $('asrStatus');
+  const multiToggle = $('multiToggle');
+  const multiStatus = $('multiStatus');
 
   const dialog = $('settingsDialog');
   const settingsForm = $('settingsForm');
@@ -708,6 +710,116 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     }
   }
 
+  function formatClockShort(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  }
+
+  // App 原生只做「说话人分离 + 逐段转写」；逐人语气/规则卡/LLM 精修与互动概览在这里用和单句模式同一套内核算
+  async function buildMultiResult(samples, diar, cfg) {
+    const sr = 16000;
+    const rawSegs = (diar.segments || []).slice().sort((a, b) => a.start - b.start);
+    if (!rawSegs.length) throw new Error('没有识别到带文字的语音段（可能全是静音、音乐或噪声）');
+    const bySpeaker = new Map();
+    for (const s of rawSegs) {
+      if (!bySpeaker.has(s.speaker)) bySpeaker.set(s.speaker, []);
+      bySpeaker.get(s.speaker).push(s);
+    }
+    // 说话人按首次出现顺序重编号为 1..N
+    const order = [...bySpeaker.keys()].sort((a, b) => bySpeaker.get(a)[0].start - bySpeaker.get(b)[0].start);
+    const noOf = new Map(order.map((id, i) => [id, i + 1]));
+    const segs = rawSegs.map((s) => ({ start: s.start, end: s.end, speaker: noOf.get(s.speaker), text: s.text, emotion: s.emotion || '', event: s.event || '' }));
+
+    const speakers = await Promise.all(
+      order.map(async (id) => {
+        const no = noOf.get(id);
+        const list = bySpeaker.get(id);
+        // 拼接该说话人自己的片段（最多 120 秒；段间留 0.12 秒静音）
+        const maxSamples = 120 * sr;
+        const pieces = [];
+        let total = 0;
+        for (const s of list) {
+          let a = Math.max(0, Math.floor(s.start * sr));
+          let b = Math.min(samples.length, Math.ceil(s.end * sr));
+          if (b - a < 160) continue;
+          if (total + (b - a) > maxSamples) {
+            b = a + (maxSamples - total);
+            if (b - a < 160) break;
+          }
+          pieces.push(samples.subarray(a, b));
+          total += b - a;
+        }
+        const gap = Math.round(0.12 * sr);
+        const spkSamples = new Float32Array(total + gap * Math.max(0, pieces.length - 1));
+        let off = 0;
+        pieces.forEach((p, i) => {
+          spkSamples.set(p, off);
+          off += p.length;
+          if (i < pieces.length - 1) off += gap;
+        });
+
+        const text = list.map((s) => s.text).join('');
+        const ruleResult = analyzeVoiceSamples(spkSamples, { text });
+        ruleResult.asr = {
+          text,
+          language: 'zh',
+          backend: diar.backend || 'sherpa-onnx · SenseVoice',
+          model: 'SenseVoice-small (int8)',
+          segments: [],
+          emotion: list[0].emotion || '',
+          event: list[0].event || '',
+        };
+        let result = ruleResult;
+        let llmError = '';
+        if (cfg) {
+          try {
+            const out = await processVoiceWithLLM(spkSamples, ruleResult, cfg);
+            result = out.result;
+            llmError = out.llmError || '';
+          } catch (err) {
+            llmError = (err && err.message) || String(err);
+          }
+        }
+        const totalSec = list.reduce((n, s) => n + Math.max(0, s.end - s.start), 0);
+        return { id, label: `说话人${no}`, segmentCount: list.length, totalSec: Number(totalSec.toFixed(2)), text, result, llmError };
+      })
+    );
+
+    // 整体互动：配了 LLM 就把带说话人的对话交给聊天概览（和聊天模式同一个提示词）
+    let overview = null;
+    let overviewError = '';
+    if (cfg) {
+      try {
+        const messages = segs.map((s, i) => ({ i, sender: `说话人${s.speaker}`, time: formatClockShort(s.start), text: s.text }));
+        overview = await chatOverview(messages, cfg);
+      } catch (err) {
+        overviewError = (err && err.message) || String(err);
+      }
+    }
+    const errors = [];
+    for (const sp of speakers) {
+      if (sp.llmError) {
+        errors.push(sp.llmError);
+        break;
+      }
+    }
+    if (overviewError) errors.push(overviewError);
+    return {
+      result: {
+        kind: 'multi',
+        durationSec: diar.durationSec || Number((samples.length / sr).toFixed(2)),
+        speakerCount: speakers.length,
+        segmentCount: segs.length,
+        segments: segs,
+        speakers,
+        overview,
+        backend: diar.backend || 'sherpa-onnx · SenseVoice + pyannote + campplus',
+        elapsedMs: diar.elapsedMs || 0,
+      },
+      llmError: errors.join('；'),
+    };
+  }
+
   async function analyzeVoiceMode() {
     if (busy) return;
     if (!voice.samples) {
@@ -720,6 +832,38 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     }
     setBusy(true);
     try {
+      // 多人对话录音：说话人分离 + 逐段转写 → 每位说话人各自测语气/规则卡（有 LLM 再精修）+ 整体互动
+      if (multiToggle && multiToggle.checked) {
+        const cfg = hasLLM() ? llmConfig : null;
+        if (isNativeApp()) {
+          const sv = getSenseVoicePlugin();
+          if (!sv || typeof sv.diarize !== 'function') throw new Error('当前 App 内核不支持说话人分离（请安装 0.8.0 及以上版本）');
+          multiStatus.className = 'asr-status';
+          multiStatus.textContent = 'App 说话人分离中（SenseVoice + 声纹）…';
+          const diar = await sv.diarize({ audio: encodePcm16Base64(voice.samples), numSpeakers: 0 });
+          const out = await buildMultiResult(voice.samples, diar || {}, cfg);
+          multiStatus.className = 'asr-status ok';
+          multiStatus.textContent = `说话人分离已就绪 · ${out.result.speakerCount} 位说话人 · ${Math.round(out.result.elapsedMs || 0)}ms`;
+          renderMultiResult(out.result, out.llmError || '');
+        } else if (serverMode) {
+          multiStatus.className = 'asr-status';
+          multiStatus.textContent = '服务端说话人分离中（SenseVoice + pyannote + 声纹）…';
+          const resp = await fetch('/api/diarize', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audio: encodePcm16Base64(voice.samples), numSpeakers: 0, llm: cfg || undefined }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) throw new Error((data && data.error) || `HTTP ${resp.status}`);
+          multiStatus.className = 'asr-status ok';
+          multiStatus.textContent = `说话人分离已就绪 · ${data.result.speakerCount} 位说话人 · ${data.result.elapsedMs}ms`;
+          renderMultiResult(data.result, data.llmError || '');
+        } else {
+          throw new Error('纯静态网页没有说话人分离能力：请用 Node 服务启动并通过 http://127.0.0.1:5183 打开，或使用 Android App 0.8.0+');
+        }
+        return;
+      }
+
       let text = voiceText.value.trim().slice(0, 3000);
       let asr = null;
       let asrWarning = '';
@@ -1036,6 +1180,88 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
       </div>`;
 
     const copyBtn = $('copyChatBtn');
+    if (copyBtn) copyBtn.addEventListener('click', () => copyResult(copyBtn));
+  }
+
+  function renderMultiResult(r, llmError) {
+    resultSection.hidden = false;
+    const notices = [];
+    if (llmError) notices.push(`<div class="notice warn">LLM 部分失败，已退回本地规则结果：${escapeHtml(llmError)}</div>`);
+    const overviewHtml = r.overview
+      ? `<div class="overview-card">
+          <div class="ov-top"><span class="ov-badge">整体互动</span>${r.overview.mood ? `<span class="ov-mood">${escapeHtml(r.overview.mood)}</span>` : ''}</div>
+          ${r.overview.overview ? `<p class="ov-text">${escapeHtml(r.overview.overview)}</p>` : ''}
+          ${
+            (r.overview.dynamics || []).length
+              ? `<ul class="ov-dyn">${r.overview.dynamics.map((d) => `<li><b>${escapeHtml(d.speaker)}</b>：${escapeHtml(d.note)}</li>`).join('')}</ul>`
+              : ''
+          }
+          ${r.overview.advice ? `<p class="ov-advice">建议：${escapeHtml(r.overview.advice)}</p>` : ''}
+        </div>`
+      : `<div class="notice">还没有整体互动判断（谁主导、谁回避、怎么接话）——配置 LLM 后再听一次，会按说话人分别精修并给出互动概览。</div>`;
+    const badge = (lv) => `<span class="likelihood ${lv}">${LIKELIHOOD_TEXT[lv] || '有可能'}</span>`;
+    const spkCards = (r.speakers || [])
+      .map((sp) => {
+        const res = sp.result || {};
+        const subs = (res.subtexts || []).length
+          ? `<ul class="subtext-list">${res.subtexts
+              .map(
+                (s) =>
+                  `<li>${badge(s.likelihood)}<div><p class="meaning">${escapeHtml(s.meaning)}</p>${
+                    s.why ? `<p class="why">依据：${escapeHtml(s.why)}</p>` : ''
+                  }</div></li>`
+              )
+              .join('')}</ul>`
+          : `<p class="empty-note">没测出什么特别的心思。</p>`;
+        const cues = (res.cues || []).length
+          ? `<div class="ci-cues">${res.cues.map((c) => `<span class="ci-cue">${escapeHtml(c.group)} · ${escapeHtml(c.label)}</span>`).join('')}</div>`
+          : '';
+        return `<div class="mu-spk-card mu-spk-${sp.id + 1}">
+            <div class="mu-spk-head">
+              <span class="mu-spk-name"><span class="mu-spk-dot"></span>${escapeHtml(sp.label)}</span>
+              <span class="mu-spk-meta">${sp.segmentCount} 段 · 共 ${sp.totalSec} 秒</span>
+              ${res.source === 'rules+llm' ? '<span class="ci-tag llm">LLM 精判</span>' : ''}
+            </div>
+            <div class="verdict level-${escapeHtml(res.level || 'low')}">
+              <div class="verdict-title">${escapeHtml(res.verdictText || '')}<span class="score-tag">${res.source === 'rules+llm' ? 'LLM 精判' : `信号分 ${escapeHtml(res.score ?? '')}`}</span></div>
+              <p class="verdict-summary">${escapeHtml(res.summary || '')}</p>
+            </div>
+            ${subs}${cues}
+            ${res.reply ? `<div class="reply-card"><h4>可以这样回</h4><p>${escapeHtml(res.reply)}</p></div>` : ''}
+            ${res.prosody || res.prosodyText ? `<details class="mu-spk-prosody"><summary>看 ${escapeHtml(sp.label)} 的语气测量</summary>${renderProsodyBlock(res)}</details>` : ''}
+          </div>`;
+      })
+      .join('');
+    const transcript = (r.segments || [])
+      .map(
+        (s) => `<div class="mu-seg mu-spk-${s.speaker}">
+            <span class="mu-time">${formatClockShort(s.start)}–${formatClockShort(s.end)}</span>
+            <span class="mu-spk">说话人${s.speaker}</span>
+            <p class="mu-text">${escapeHtml(s.text)}</p>
+          </div>`
+      )
+      .join('');
+    resultSection.innerHTML = `
+      <div class="mu-head">
+        <div>
+          <div class="mu-title">多人对话录音分析</div>
+          <p class="mu-sub">${Number(r.durationSec || 0).toFixed(1)} 秒 · ${r.speakerCount} 位说话人 · ${r.segmentCount} 段语音 · ${escapeHtml(r.backend || '')}${r.elapsedMs ? ` · 分离转写 ${Math.round(r.elapsedMs / 100) / 10}s` : ''}</p>
+        </div>
+        <button id="copyMultiBtn" class="link-btn" type="button">复制结果</button>
+      </div>
+      <div class="result-body">
+        ${notices.join('')}
+        ${overviewHtml}
+        <div class="block">
+          <h4>每位说话人<small>只用他自己那几段的声音测语气</small></h4>
+          <div class="mu-speaker-grid">${spkCards}</div>
+        </div>
+        <div class="block">
+          <h4>说话人时间轴<small>自动分离 + 逐段转写 · 编号按首次出现顺序，不等于真实身份</small></h4>
+          <div class="mu-transcript">${transcript}</div>
+        </div>
+      </div>`;
+    const copyBtn = $('copyMultiBtn');
     if (copyBtn) copyBtn.addEventListener('click', () => copyResult(copyBtn));
   }
 
@@ -1489,6 +1715,49 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     if (e.target === dialog) dialog.close();
   });
 
+  // ── 说话人分离（多人对话录音）可用性 ─────────────────────────
+  async function refreshMultiStatus() {
+    if (!multiToggle || !multiStatus) return;
+    const set = (ok, text) => {
+      multiToggle.disabled = !ok;
+      if (!ok) multiToggle.checked = false;
+      multiStatus.textContent = text;
+      multiStatus.className = `asr-status ${ok ? 'ok' : 'err'}`;
+    };
+    if (isNativeApp()) {
+      const sv = getSenseVoicePlugin();
+      if (sv && typeof sv.diarize === 'function') {
+        let diarOk = true;
+        let diarErr = '';
+        try {
+          const st = await sv.status();
+          if (st && st.diarization) {
+            diarOk = st.diarization.available !== false;
+            diarErr = st.diarization.error || '';
+          }
+        } catch {}
+        if (diarOk) set(true, '说话人分离可用：App 原生（pyannote + campplus 声纹）');
+        else set(false, `说话人分离不可用：${diarErr || '缺少分离模型'}`);
+      } else {
+        set(false, '说话人分离不可用：当前 App 内核不支持（需 0.8.0+）');
+      }
+      return;
+    }
+    if (serverMode) {
+      try {
+        const resp = await fetch('/api/asr-status');
+        const data = await resp.json();
+        const d = (data && data.diarization) || {};
+        if (d.ok) set(true, '说话人分离可用：服务端 sherpa-onnx（SenseVoice + pyannote + 声纹）');
+        else set(false, `说话人分离不可用：${d.error || '缺少模型或依赖（可运行 node scripts/fetch-native-assets.mjs 下载）'}`);
+      } catch {
+        set(false, '说话人分离不可用：检查服务端状态失败');
+      }
+      return;
+    }
+    set(false, '说话人分离不可用：纯静态网页不支持，请用 Node 服务（http://127.0.0.1:5183）或 Android App 0.8.0+');
+  }
+
   // ── ASR 服务状态 ─────────────────────────────────────────────
   async function refreshAsrStatus() {
     if (!serverMode) {
@@ -1596,6 +1865,7 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
         return content;
       });
       await refreshAsrStatus();
+      await refreshMultiStatus();
       return;
     }
 
@@ -1634,6 +1904,7 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
       setLLMTransport(null);
     }
     await refreshAsrStatus();
+      await refreshMultiStatus();
   }
 
   // ── 启动 ────────────────────────────────────────────────────

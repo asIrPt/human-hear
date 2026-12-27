@@ -68,6 +68,14 @@
           <span id="asrStatus" class="asr-status">检查 ASR 服务…</span>
         </div>
 
+        <div class="asr-row">
+          <label class="check-row" for="multiToggle">
+            <input id="multiToggle" type="checkbox" />
+            <span>多人对话录音：自动区分说话人（2–4 人），分别测语气并分析互动</span>
+          </label>
+          <span id="multiStatus" class="asr-status">检查说话人分离…</span>
+        </div>
+
         <div class="voice-transcript">
           <label class="field-label" for="voiceText">文字（可选）<span class="field-sub">留空时会自动 ASR 识别；也可以手动打在这里（以你写的为准），或只贴文字单独分析</span></label>
           <textarea id="voiceText" class="voice-text" placeholder="例如：没事，你忙吧。&#10;可以只贴一句，也可以把前后几句一起贴上，判断会更准。" maxlength="3000"></textarea>
@@ -133,7 +141,7 @@
   </main>
 
   <footer class="foot">
-    human-hear 0.7.1 · 分析全部在浏览器里完成，文字与语音只留在本机（仅在你配置了模型接口时发给它）·
+    human-hear 0.8.0 · 分析全部在浏览器里完成，文字与语音只留在本机（仅在你配置了模型接口时发给它）·
     <span>提示仅基于文字与语气信号，脱离上下文可能误读，请以真实沟通为准。</span>
   </footer>
 

@@ -869,3 +869,28 @@ textarea.chat-input:focus { border-color: #d9b27c; background: #fff; box-shadow:
   .chat-head { padding: 16px; }
   .ci-text { flex-basis: 100%; white-space: normal; }
 }
+
+/* ── 多人对话录音结果 ─────────────────────────────── */
+.mu-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+.mu-title { font-family:var(--serif); font-size:20px; font-weight:700; color:var(--ink); }
+.mu-sub { margin:4px 0 0; font-size:12.5px; color:var(--muted); line-height:1.6; }
+.mu-speaker-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:12px; }
+.mu-spk-card { border:1px solid var(--line); border-radius:12px; padding:14px 16px; background:var(--card); border-top:4px solid var(--spk, var(--accent)); }
+.mu-spk-head { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
+.mu-spk-name { display:inline-flex; align-items:center; gap:6px; font-weight:700; font-size:15px; color:var(--ink); }
+.mu-spk-dot { width:10px; height:10px; border-radius:50%; background:var(--spk, var(--accent)); display:inline-block; }
+.mu-spk-meta { font-size:12px; color:var(--muted); }
+.mu-spk-card .verdict { margin:6px 0 8px; padding:10px 12px; border-radius:10px; }
+.mu-spk-card .verdict-title { font-size:15px; }
+.mu-spk-card .verdict-summary { font-size:13px; margin-top:4px; }
+.mu-spk-prosody { margin-top:10px; }
+.mu-spk-prosody summary { cursor:pointer; font-size:12.5px; color:var(--muted); }
+.mu-transcript { display:flex; flex-direction:column; gap:8px; }
+.mu-seg { display:grid; grid-template-columns:78px 86px 1fr; gap:10px; align-items:baseline; padding:8px 10px; border-radius:10px; background:#faf6ee; border-left:3px solid var(--spk, var(--accent)); }
+.mu-seg .mu-time { font-size:11.5px; color:var(--muted); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.mu-seg .mu-spk { font-size:12px; font-weight:700; color:var(--spk, var(--accent-deep)); white-space:nowrap; }
+.mu-seg .mu-text { font-size:14px; color:var(--ink); line-height:1.65; word-break:break-word; }
+.mu-seg .mu-tags { display:block; margin-top:2px; font-size:11px; color:var(--muted); }
+.mu-spk-1 { --spk:#b45309; } .mu-spk-2 { --spk:#2563a8; } .mu-spk-3 { --spk:#3f7d4e; } .mu-spk-4 { --spk:#8b4ea6; }
+.mu-spk-5 { --spk:#b3306b; } .mu-spk-6 { --spk:#0f7c80; } .mu-spk-7 { --spk:#7a6a1f; } .mu-spk-8 { --spk:#5a5a5a; }
+@media (max-width: 560px) { .mu-seg { grid-template-columns: 1fr; gap:2px; } }
