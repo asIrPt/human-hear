@@ -131,6 +131,14 @@ npm start        # 等价于 node server.mjs
   - 无头 Chrome 走 server 模式：上传 16s wav → 页面显示「多人对话录音分析 · 2 位说话人 · 4 段语音」+ 两位说话人卡片 + 时间轴；配 mock LLM 后出现「整体互动」概览与逐人「LLM 精判」；App 原生 mock（`diarize`）同一套页面逻辑通过，控制台 0 报错。
 - **限制**：仅凭声音只能区分“说话人几”，不知道真实身份；抢话/重叠说话/背景电视声/方言/极短语气词归属会不稳；3 人以上精度下降；单段上限 3 分钟，每位说话人最多取 120 秒音频测语气；WASM 版服务端比原生慢（约 1/4–1/3 实时）。
 
+### 移动端排版（0.8.1）
+
+- `@media (max-width: 640px)`：隐藏长提示 `.voice-tip`；上传区/图标/标题压缩；两个录音按钮等宽；ASR 状态单行省略；文本框缩到 56px；示例标签改为**单行横向滑动**；顶栏收紧避免「设置」被挤成竖排；多人结果卡片窄屏单列。
+- **操作按钮吸底**：`.input-actions` 在手机上为 `position: sticky; bottom: 8px` 的浮条（半透明底 + 圆角阴影），「听一听」`flex: 1` 高 46px——在输入面板里不用翻到最底下也能点。
+- **防溢出**：`.col-main` 改为 `grid-template-columns: minmax(0, 1fr)`（原来的隐式 `auto` 列会被横滑示例条的 max-content 撑宽），`.input-panel / #singlePane / #chatPane` 加 `min-width: 0`。
+- **结果自动滚入视野**：`renderResult / renderChatResult / renderMultiResult / renderError` 末尾调用 `revealResultOnMobile()`，≤640px 时 `scrollIntoView` 到结果面板。
+- 实测（390×844 无头 Chrome）：输入面板高度 987 → 609px；「听一听」从文档 y=973（首屏外）提前到 y=565，宽 254px、首屏可见；点示例分析后 `scrollY=695`、结果面板 `top=0`，`scrollWidth == innerWidth` 无横向溢出；截图检查顶栏/上传区/复选框/示例条/结果卡排版正常。
+
 ## 两种分析模式
 
 | 模式 | 怎么开启 | 说明 |

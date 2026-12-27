@@ -88,7 +88,7 @@ body {
   gap: 18px;
   align-items: start;
 }
-.col-main { display: grid; gap: 18px; min-width: 0; }
+.col-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; min-width: 0; }
 .col-side { display: grid; gap: 18px; }
 
 .panel {
@@ -894,3 +894,66 @@ textarea.chat-input:focus { border-color: #d9b27c; background: #fff; box-shadow:
 .mu-spk-1 { --spk:#b45309; } .mu-spk-2 { --spk:#2563a8; } .mu-spk-3 { --spk:#3f7d4e; } .mu-spk-4 { --spk:#8b4ea6; }
 .mu-spk-5 { --spk:#b3306b; } .mu-spk-6 { --spk:#0f7c80; } .mu-spk-7 { --spk:#7a6a1f; } .mu-spk-8 { --spk:#5a5a5a; }
 @media (max-width: 560px) { .mu-seg { grid-template-columns: 1fr; gap:2px; } }
+
+/* ── 移动端排版优化（0.8.1）：手机上「听一听」不再沉到面板最底下 ───────────── */
+@media (max-width: 640px) {
+  /* 顶栏：防止「设置」被挤成竖排 */
+  .topbar { gap: 8px; }
+  .brand { gap: 10px; min-width: 0; }
+  .mark { width: 34px; height: 34px; }
+  .top-actions { gap: 6px; flex: none; }
+  .pill { padding: 3px 8px; font-size: 11px; }
+  #openSettings { white-space: nowrap; padding: 6px 11px; font-size: 13px; }
+
+  /* 输入面板紧凑化：收起长提示、缩矮上传区和文本框、示例一行横滑 */
+  .input-panel { padding: 14px 14px 12px; }
+  .input-modes { margin-bottom: 10px; }
+  .panel-head { margin-bottom: 8px; }
+  .drop-zone { padding: 12px 12px; gap: 3px; border-radius: 12px; }
+  .dz-icon { width: 26px; height: 26px; }
+  .dz-title { font-size: 14px; }
+  .dz-sub { font-size: 11px; line-height: 1.45; }
+  .voice-row { gap: 8px; margin-top: 10px; }
+  .voice-row .btn { flex: 1 1 0; min-width: 0; padding: 10px 8px; }
+  .voice-tip { display: none; }
+  .asr-row { gap: 2px 8px; margin-top: 8px; font-size: 12.5px; }
+  .asr-row .check-row { font-size: 12.5px; line-height: 1.45; align-items: flex-start; }
+  .asr-row .check-row input { width: 14px; height: 14px; margin-top: 2px; flex: none; }
+  .asr-status { flex: 1 1 100%; min-width: 0; font-size: 11.5px; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .voice-transcript { margin-top: 8px; gap: 4px; }
+  .voice-transcript .field-sub { display: none; }
+  textarea.voice-text { min-height: 56px; height: 56px; font-size: 15px; padding: 9px 12px; line-height: 1.5; }
+  .samples { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 8px 0 4px; padding-bottom: 4px; scrollbar-width: none; }
+  .samples::-webkit-scrollbar { display: none; }
+  .samples-label { flex: 0 0 auto; font-size: 11.5px; }
+  .samples .chip { flex: 0 0 auto; white-space: nowrap; padding: 4px 10px; font-size: 12.5px; }
+
+  /* 操作按钮吸底：在输入面板里滚动时始终贴在屏幕底部 */
+  .input-actions {
+    position: sticky;
+    bottom: 8px;
+    z-index: 30;
+    margin: 8px -6px 0;
+    padding: 8px;
+    background: rgba(255, 253, 248, 0.96);
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    box-shadow: 0 -6px 18px -10px rgba(60, 45, 20, 0.28), 0 10px 22px -14px rgba(60, 45, 20, 0.35);
+  }
+  .input-actions .btn.primary { flex: 1 1 auto; padding: 12px 18px; font-size: 15.5px; }
+  .input-actions .btn.ghost { padding: 12px 14px; }
+  #inputHint { margin-top: 6px; font-size: 11.5px; }
+
+  /* 聊天输入面板同样受益：文本框略矮一点 */
+  textarea.chat-input { min-height: 150px; }
+  /* 结果区：多人卡片等窄屏不溢出 */
+  .mu-speaker-grid { grid-template-columns: 1fr; }
+  .mu-title { font-size: 18px; }
+  .mu-head { margin-bottom: 6px; }
+}
+
+/* 移动端横向滑动示例条不能把主列撑宽（grid 隐式 auto 列会按 max-content 撑开） */
+.input-panel { min-width: 0; }
+#singlePane, #chatPane { min-width: 0; }

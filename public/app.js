@@ -1181,6 +1181,7 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
 
     const copyBtn = $('copyChatBtn');
     if (copyBtn) copyBtn.addEventListener('click', () => copyResult(copyBtn));
+    revealResultOnMobile();
   }
 
   function renderMultiResult(r, llmError) {
@@ -1263,6 +1264,19 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
       </div>`;
     const copyBtn = $('copyMultiBtn');
     if (copyBtn) copyBtn.addEventListener('click', () => copyResult(copyBtn));
+    revealResultOnMobile();
+  }
+
+  // 手机上结果面板在输入面板下方：渲染完自动滚过去，省得用户找不到
+  function revealResultOnMobile() {
+    if (!window.matchMedia || !window.matchMedia('(max-width: 640px)').matches) return;
+    setTimeout(() => {
+      try {
+        resultSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch {
+        resultSection.scrollIntoView();
+      }
+    }, 80);
   }
 
   function renderError(message) {
@@ -1275,6 +1289,7 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
           <p class="verdict-summary">${escapeHtml(message)}</p>
         </div>
       </div>`;
+    revealResultOnMobile();
   }
 
   // ── 语气测量面板 ────────────────────────────────────────────
@@ -1492,6 +1507,7 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
 
     const copyBtn = $('copyBtn');
     if (copyBtn) copyBtn.addEventListener('click', () => copyResult(copyBtn));
+    revealResultOnMobile();
   }
 
   async function copyResult(btn) {
