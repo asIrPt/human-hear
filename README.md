@@ -137,6 +137,7 @@ npm start        # 等价于 node server.mjs
 - **操作按钮吸底**：`.input-actions` 在手机上为 `position: sticky; bottom: 8px` 的浮条（半透明底 + 圆角阴影），「听一听」`flex: 1` 高 46px——在输入面板里不用翻到最底下也能点。
 - **防溢出**：`.col-main` 改为 `grid-template-columns: minmax(0, 1fr)`（原来的隐式 `auto` 列会被横滑示例条的 max-content 撑宽），`.input-panel / #singlePane / #chatPane` 加 `min-width: 0`。
 - **结果自动滚入视野**：`renderResult / renderChatResult / renderMultiResult / renderError` 末尾调用 `revealResultOnMobile()`，≤640px 时 `scrollIntoView` 到结果面板。
+- **试听音频时长修正（0.8.3）**：`applyDecodedVoice()` 不再把 MediaRecorder 录出来的 webm blob 交给 `<audio id="audioPreview">`（webm 容器缺时长元数据，手机 WebView 播放器会显示成 `0:00 / 0:50` 之类），改为用解码后的 16k 样本经 `samplesToWavBlob()` 重新封成 WAV 作为试听源。实测假麦克风录 2.9 秒：`audioPreview.duration = 2.94`、blob 为 `audio/wav`（94KB），与「2.9 秒」一致。
 - 实测（390×844 无头 Chrome）：输入面板高度 987 → 609px；「听一听」从文档 y=973（首屏外）提前到 y=565，宽 254px、首屏可见；点示例分析后 `scrollY=695`、结果面板 `top=0`，`scrollWidth == innerWidth` 无横向溢出；截图检查顶栏/上传区/复选框/示例条/结果卡排版正常。
 
 ## 性能优化（0.8.2）

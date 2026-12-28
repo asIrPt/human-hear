@@ -305,7 +305,7 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     return { samples: rendered.getChannelData(0), duration: buf.duration };
   }
 
-  function encodePcm16Base64(samples) {
+  function encodePcm16Bytes(samples) {
     const n = samples.length;
     const bytes = new Uint8Array(n * 2);
     const view = new DataView(bytes.buffer);
@@ -313,12 +313,43 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
       const s = Math.max(-1, Math.min(1, samples[i]));
       view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
     }
+    return bytes;
+  }
+
+  function encodePcm16Base64(samples) {
+    const bytes = encodePcm16Bytes(samples);
     let binary = '';
     const chunk = 0x8000;
     for (let i = 0; i < bytes.length; i += chunk) {
       binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
     }
     return btoa(binary);
+  }
+
+  // Float32 采样 → 可直接给 <audio> 播放的 WAV Blob（16k 单声道 16bit），时长由样本数精确决定。
+  // 试听统一走它而不是 MediaRecorder 的 webm blob：webm 容器没写时长元数据，手机 WebView / Chrome
+  // 的原生播放器会显示错误时长（2.3 秒的录音显示成 0:50 这种）。
+  function samplesToWavBlob(samples, sampleRate = 16000) {
+    const pcm = encodePcm16Bytes(samples);
+    const header = new ArrayBuffer(44);
+    const dv = new DataView(header);
+    const w = (o, s) => {
+      for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i));
+    };
+    w(0, 'RIFF');
+    dv.setUint32(4, 36 + pcm.length, true);
+    w(8, 'WAVE');
+    w(12, 'fmt ');
+    dv.setUint32(16, 16, true);
+    dv.setUint16(20, 1, true);
+    dv.setUint16(22, 1, true);
+    dv.setUint32(24, sampleRate, true);
+    dv.setUint32(28, sampleRate * 2, true);
+    dv.setUint16(32, 2, true);
+    dv.setUint16(34, 16, true);
+    w(36, 'data');
+    dv.setUint32(40, pcm.length, true);
+    return new Blob([header, pcm], { type: 'audio/wav' });
   }
 
   // base64(Int16LE mono 16k) → Float32Array(-1..1)
@@ -355,7 +386,10 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     voice.name = name || '语音';
 
     if (voice.previewUrl) URL.revokeObjectURL(voice.previewUrl);
-    voice.previewUrl = URL.createObjectURL(blob);
+    // 试听源统一用解码后的 16k 样本重新封成 WAV：播放器显示的时长 = 实际录音时长（2.3 秒就是 0:02），
+    // 不再用录音/上传时那个时长不可靠的 blob
+    const previewBlob = samples && samples.length ? samplesToWavBlob(samples, 16000) : blob;
+    voice.previewUrl = URL.createObjectURL(previewBlob);
     audioPreview.src = voice.previewUrl;
     audioPreview.hidden = false;
 
