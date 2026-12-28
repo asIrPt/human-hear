@@ -8,7 +8,7 @@ import {
 } from '/lib/pipeline.mjs';
 import { setLLMTransport, testLLM, chatOverview } from '/lib/llm.mjs';
 import { prepareForAsr } from '/lib/audio-prep.mjs';
-import { applyAsrFixes } from '/lib/asr-fix.mjs';
+import { applyAsrFixes, stripAsrTrailingPeriod } from '/lib/asr-fix.mjs';
 import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
 
 (() => {
@@ -809,7 +809,8 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
         });
 
         const text = list.map((s) => s.text).join('');
-        const ruleResult = analyzeVoiceSamples(spkSamples, { text });
+        // 说话人的文字全部来自 ASR 转写：标点风格类规则（短句加句号等）不参与判断
+        const ruleResult = analyzeVoiceSamples(spkSamples, { text, fromAsr: true });
         ruleResult.asr = {
           text,
           language: 'zh',
@@ -918,8 +919,9 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
           if (r.ok) {
             asr = r.asr;
             if (r.text) {
-              // 规则层的同音字修正（好吧/你忙吧/再说…）；LLM 纠错在下一步继续做
-              text = applyAsrFixes(r.text.slice(0, 3000));
+              // 规则层的同音字修正（好吧/你忙吧/再说…）+ 去掉 ASR 习惯补在句尾的「。」
+              // （句号是识别模型加的、不是对方打的，留着会误触发「短句加句号」这类标点习惯判断）；LLM 纠错在下一步继续做
+              text = stripAsrTrailingPeriod(applyAsrFixes(r.text.slice(0, 3000)));
               asr = { ...asr, text };
             } else {
               asrWarning = '没有识别出清晰的语音内容（可能是环境音、纯音乐，或说话太轻、太吵）。';
@@ -931,7 +933,8 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
       }
 
       // 语气（原始采样）→ 叠 ASR 文字（规则修正）→ 可选 LLM（同音字纠错 + 卡片）
-      const result = analyzeVoiceSamples(voice.samples, { text });
+      // fromAsr：文字来自语音转写时，标点风格类规则不参与判断
+      const result = analyzeVoiceSamples(voice.samples, { text, fromAsr: Boolean(asr && asr.text) });
       result.asr = asr;
       result.asrWarning = asrWarning;
       const out = await processVoiceWithLLM(voice.samples, result, hasLLM() ? llmConfig : null);

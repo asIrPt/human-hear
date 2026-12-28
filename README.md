@@ -24,6 +24,12 @@ npm start        # 等价于 node server.mjs
   2. 其余情况（纯静态托管、手机 WebView、或 8790 没起）→ **浏览器内 WASM Whisper**（transformers.js + onnxruntime-web，模型 `onnx-community/whisper-base` 的 q8 量化版，首次下载约 76MB（encoder 23MB + decoder_merged 53MB），之后走缓存；单线程 WASM，实测 1.6 秒中文语音约 5 秒出结果）。`public/asr-worker.mjs` 跑在模块 Worker 里，不卡页面；输出会过滤 Whisper 在静音/噪声上的固定套话和复读。
   - 模型文件经 `GET /api/hf/<repo>/<path>` 同源代理（Node 去 `hf-mirror.com` 取并缓存到 `data/models/`，只放行 `onnx-community|Xenova` 的 `whisper-tiny|base|small` 仓库）。原因：浏览器直连 hf-mirror 拉权重时，文件会 302 到 `cas-bridge.xethub.hf.co`，那一步不带 CORS 头会 `Failed to fetch`。纯静态部署没有这个代理时，worker 会自动退回直连 hf-mirror（能否成功取决于网络环境）。
 - **网页版语音识别走本地模型（0.7.1 起）**：`runBrowserAsr()` 先 `HEAD /models/onnx-community/whisper-base/config.json` 探测；站点自带 `dist/models` 时直接同源加载（完全离线，不再依赖 hf-mirror），没带才退回 `/api/hf` 代理或 hf-mirror 下载。`refreshAsrStatus()` 的状态文案也据此区分“已随站点打包”与“首次下载”。实测：纯静态服务器下 `Capacitor` 不存在 → 录一段 → 本机 whisper WASM 识别成功、0 控制台报错；`server.mjs` 模式（8790 未开）同样可用。
+- **ASR 标点不参与判断（0.8.4 起）**：SenseVoice / Whisper 几乎总会在陈述句末尾自动补一个「。」，这不是对方打出来的，之前会误触发「短句加句号 → 语气克制」。
+  - `lib/asr-fix.mjs → stripAsrTrailingPeriod()`：单句语音里把 ASR 文本末尾的 `。．.`（含尾随空格）去掉，保留 `？/！` 与数字小数点（`版本3.5` 不变）；结果页的「语音识别」文本与分析用文本一致。
+  - `analyzeText(raw, { fromAsr:true })` / `analyzeVoiceSamples(samples, { text, fromAsr:true })`：`typingOnly` 规则（`period-short` 短句加句号、`ellipsis` 省略号收尾、`qmark-multi` 连用问号、`excl-multi` 连用感叹号）**在文字来自 ASR 时跳过**；手填文字与聊天记录照旧生效。
+  - 所有 ASR 来源都带 `fromAsr`：页面单句语音、App 单句（含 LLM 纠错后的重算 `processVoiceWithLLM`）、服务端 `/api/analyze-voice`、多人对话逐人分析（页面 `buildMultiResult` 与 `server.mjs handleDiarize`）。
+  - LLM 提示词在【原句】后追加说明：“原句由语音自动转写得到，标点是识别模型自动添加的，不代表对方的打字或标点习惯”。
+  - 单测：手打「有点离谱了。」命中 `period-short`（0.5 分）；`fromAsr` 同文 0 个 cue、0 分；手打「真的吗？？」命中 `qmark-multi`，`fromAsr` 不命中；LLM 纠错若回带「。」也会被 strip 掉，不会误判成“已纠错”。
 - **ASR 前处理与纠错（0.6.2 起）**：
   - 送识别前先过 `lib/audio-prep.mjs` 的 `prepareForAsr()`：20ms 帧能量找语音段 → 裁掉首尾静音（各留 150ms）→ 把 >0.7 秒的停顿压到约 0.5 秒 → 峰值归一到 0.7（上限 +18dB）；整段静音直接不送识别。**只改送 ASR 的拷贝**，语气分析仍用原始采样（绝对音量/停顿特征不变）。
   - 规则层同音修正 `lib/asr-fix.mjs`：`你慢吧→你忙吧`、`改天在说→改天再说`、`好把→好吧` 等保守替换，纯离线可用。

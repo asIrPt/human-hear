@@ -7,7 +7,7 @@ import { transcribePcm, asrStatus } from './lib/asr.mjs';
 import { sherpaStatus, senseVoiceTranscribe, diarizeAndRecognize } from './lib/sherpa-node.mjs';
 import { chatCompletion, testLLM, chatOverview } from './lib/llm.mjs';
 import { prepareForAsr, floatsToPcm16 } from './lib/audio-prep.mjs';
-import { applyAsrFixes } from './lib/asr-fix.mjs';
+import { applyAsrFixes, stripAsrTrailingPeriod } from './lib/asr-fix.mjs';
 import {
   analyzeTextFull,
   analyzeVoiceSamples,
@@ -25,7 +25,7 @@ const NODE_MODULES_DIR = path.join(__dirname, 'node_modules');
 const MODEL_CACHE_DIR = path.join(__dirname, 'data', 'models');
 const PORT = Number(process.env.PORT) || 5183;
 const HOST = process.env.HOST || '127.0.0.1';
-const VERSION = '0.8.3';
+const VERSION = '0.8.4';
 const MAX_BODY = 256 * 1024;
 // 语音：16k 单声道 Int16，3 分钟约 5.8MB，base64 后约 7.7MB
 const MAX_VOICE_BODY = 14 * 1024 * 1024;
@@ -176,7 +176,8 @@ async function handleAnalyzeVoice(req, res) {
         const prepPcm = Buffer.from(floatsToPcm16(prep.samples).buffer);
         const r = await transcribePcm(prepPcm, { sampleRate: TARGET_RATE, timeoutMs: asrTimeoutMs });
         if (r.text) {
-          const fixed = applyAsrFixes(r.text.slice(0, 3000));
+          // 同音字修正 + 去掉 ASR 习惯补在句尾的「。」（不是对方打的，避免误触发标点风格类判断）
+          const fixed = stripAsrTrailingPeriod(applyAsrFixes(r.text.slice(0, 3000)));
           asr = { ...r, text: fixed };
           text = fixed;
         } else {
@@ -189,7 +190,7 @@ async function handleAnalyzeVoice(req, res) {
     }
   }
 
-  const result = analyzeVoiceSamples(samples, { text });
+  const result = analyzeVoiceSamples(samples, { text, fromAsr: Boolean(asr && asr.text) });
   result.asr = asr;
   result.asrWarning = asrWarning;
 
@@ -461,7 +462,8 @@ async function handleDiarize(req, res) {
         });
 
         const text = segs.map((s) => s.text).join('');
-        const ruleResult = analyzeVoiceSamples(spkSamples, { text });
+        // 说话人的文字全部来自 ASR 转写：标点风格类规则不参与判断
+        const ruleResult = analyzeVoiceSamples(spkSamples, { text, fromAsr: true });
         ruleResult.asr = { text, language: 'zh', backend: 'sherpa-onnx · SenseVoice', model: 'SenseVoice-small (int8)', segments: [], emotion: segs[0].emotion || '', event: segs[0].event || '' };
         let result = ruleResult;
         let llmError = '';
