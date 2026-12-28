@@ -147,7 +147,7 @@ npm start        # 等价于 node server.mjs
   |---|---|---|
   | 16s 双人对话：分离 + 4 段转写 | 3.2–4.9s | **0.70s**（首次进程内还含 ~1.9s 模型加载） |
   | 56.9s 四人对话：分离 + 10 段转写 | 14–17.5s | **3.35s** |
-  - 线程数 `min(4, floor(核数/2))`；`/api/asr-status` 新增 `runtime: 'native'|'wasm'`、`threads`。
+  - 线程数 `min(4, floor(核数/2))`；`/api/asr-status` 顶层新增 `runtime`（`'native'`=原生多线程 / `'wasm'`=单线程兜底 / `''` 都没有）、`package`、`threads`、`sensevoice`（以前只有 `asr` 与 `diarization`，`runtime/threads` 只在 `sherpaStatus()` 里，0.8.2 的接口漏了，现补上）。
   - 分离分段模型换 **int8 版 pyannote**（`model.int8.onnx` 1.47MB，替换 5.72MB fp32）：四人中文样例 4 人 10 段时间戳差异 ≤0.3s、结果一致；App assets 文件名 `pyannote-segmentation-3-0-int8.onnx`。
 - **App**：`SenseVoicePlugin` 线程数从固定 2 改为 `min(4, 核数/2)`（SenseVoice + 分段 + 声纹）；新增 `warmup({ diarization? })` 后台预热——页面加载时预热 SenseVoice、勾选多人对话时预热分离模型，首次点「听一听」不用再等模型加载。
 - **LLM 并行**：多人对话的「整体互动」与逐人精修并行发出（服务端 `handleDiarize` 与页面 `buildMultiResult` 都改），少等一轮 LLM。
@@ -244,7 +244,8 @@ human-hear/
   - `result`: `{ kind:'multi', durationSec, speakerCount, segmentCount, segments:[{start,end,speaker,text,emotion,event}], speakers:[{id,label,segmentCount,totalSec,text,result,llmError}], overview?, backend, elapsedMs }`
   - 音频 1.5–180 秒；分离/转写用本机 sherpa-onnx（模型缺失时返回 `{ ok:false, error }` 说明缺什么）
 - `POST /api/llm-chat` `{ llm, system, user, temperature?, timeoutMs?, maxTokens? }` → `{ ok, content }` 或 `{ ok:false, error }`（本机 LLM 代理，绕开浏览器 CORS）
-- `GET /api/asr-status` → `{ ok, asr: { ok, backend, model, error?, source: 'whisper-8790'|'sensevoice-local'|'' }, diarization: { ok, model, error, ready } }`
+- `GET /api/asr-status` → `{ ok, asr: { ok, backend, model, error?, source: 'whisper-8790'|'sensevoice-local'|'' }, diarization: { ok, model, error, ready }, runtime: 'native'|'wasm'|'', package, threads, sensevoice: { ok, model, error, ready } }`
+  - `runtime/package/threads/sensevoice` 是服务端本机 sherpa-onnx 的运行时信息（与 `sherpaStatus()` 一致）：`native` = 原生多线程包 `sherpa-onnx-node`，`wasm` = 单线程兜底包，空串 = 两个包都没装；不加载模型也能返回
 - `GET /api/hf/<repo>/<path>` → 浏览器内 Whisper 的模型文件代理（只放行 `onnx-community|Xenova` 的 `whisper-tiny|base|small`，缓存到 `data/models/`）
 - 静态：`GET /lib/<name>.mjs`（分析内核）、`GET /vendor/transformers/*`、`GET /vendor/ort/*`（来自 node_modules，供浏览器内 Whisper 使用）
 - `POST /api/test-llm` `{ llm }` → `{ ok, model, reply }` 或 `{ ok: false, error }`

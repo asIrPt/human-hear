@@ -354,6 +354,11 @@ async function handleAsrStatus(res) {
       source: base.ok ? 'whisper-8790' : localOk ? 'sensevoice-local' : '',
     },
     diarization: sv.diarization,
+    // 服务端本机 sherpa-onnx 的运行时信息（与 sherpaStatus() 一致；native = 多线程原生包，wasm = 单线程兜底）
+    runtime: sv.runtime,
+    package: sv.package,
+    threads: sv.threads,
+    sensevoice: sv.sensevoice,
   });
 }
 
