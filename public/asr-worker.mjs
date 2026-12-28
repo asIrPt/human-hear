@@ -54,7 +54,11 @@ function applyModelSource(source, host, template) {
 applyModelSource(origin && origin.startsWith('http') && !origin.startsWith('file:') ? 'home' : 'hf');
 if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {
   env.backends.onnx.wasm.wasmPaths = '/vendor/ort/';
-  env.backends.onnx.wasm.numThreads = 1; // 没有 COOP/COEP 头时多线程起不来，单线程最稳
+  // 本地 server.mjs 已带 COOP/COEP（crossOriginIsolated），浏览器支持 WASM 多线程时按核数开 1–4 线程；
+  // 纯静态托管通常没有这些响应头，自动退回单线程
+  const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 1;
+  const isolated = typeof self !== 'undefined' && Boolean(self.crossOriginIsolated);
+  env.backends.onnx.wasm.numThreads = isolated ? Math.max(1, Math.min(4, cores - 1)) : 1;
 }
 
 /**

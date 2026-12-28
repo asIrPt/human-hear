@@ -31,12 +31,14 @@ if (forApp) {
     console.warn('[build-web] 缺少 data/models/sherpa/sense-voice/{model.int8.onnx,tokens.txt}，App 内 SenseVoice 不可用（先运行 node scripts/fetch-native-assets.mjs）');
   }
   // 多人对话：pyannote 分段 + 3D-Speaker campplus 声纹（给原生说话人分离用）
-  const segSrc = path.join(root, 'data', 'models', 'sherpa', 'diarization', 'sherpa-onnx-pyannote-segmentation-3-0', 'model.onnx');
+  const segSrc = path.join(root, 'data', 'models', 'sherpa', 'diarization', 'sherpa-onnx-pyannote-segmentation-3-0', 'model.int8.onnx');
+  const segSrcFp32 = path.join(root, 'data', 'models', 'sherpa', 'diarization', 'sherpa-onnx-pyannote-segmentation-3-0', 'model.onnx');
+  const segPick = existsSync(segSrc) ? segSrc : segSrcFp32;
   const embSrc = path.join(root, 'data', 'models', 'sherpa', 'diarization', '3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx');
   const diarDst = path.join(dist, 'models', 'sense-voice', 'diarization');
-  if (existsSync(segSrc) && existsSync(embSrc)) {
+  if (existsSync(segPick) && existsSync(embSrc)) {
     mkdirSync(diarDst, { recursive: true });
-    cpSync(segSrc, path.join(diarDst, 'pyannote-segmentation-3-0.onnx'));
+    cpSync(segPick, path.join(diarDst, 'pyannote-segmentation-3-0-int8.onnx'));
     cpSync(embSrc, path.join(diarDst, '3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx'));
   } else {
     console.warn('[build-web] 缺少说话人分离模型（pyannote-segmentation / campplus），App 内多人对话分离不可用（先运行 node scripts/fetch-native-assets.mjs）');

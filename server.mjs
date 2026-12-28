@@ -25,7 +25,7 @@ const NODE_MODULES_DIR = path.join(__dirname, 'node_modules');
 const MODEL_CACHE_DIR = path.join(__dirname, 'data', 'models');
 const PORT = Number(process.env.PORT) || 5183;
 const HOST = process.env.HOST || '127.0.0.1';
-const VERSION = '0.8.1';
+const VERSION = '0.8.2';
 const MAX_BODY = 256 * 1024;
 // 语音：16k 单声道 Int16，3 分钟约 5.8MB，base64 后约 7.7MB
 const MAX_VOICE_BODY = 14 * 1024 * 1024;
@@ -411,6 +411,22 @@ async function handleDiarize(req, res) {
     bySpeaker.get(seg.speaker).push(seg);
   }
 
+  // 整体互动（LLM）与逐人精修并行发出，省一轮等待
+  let overview = null;
+  let overviewError = '';
+  const overviewPromise = cfg
+    ? chatOverview(
+        diar.segments.map((s, i) => ({ i, sender: `说话人${s.speaker + 1}`, time: formatClock(s.start), text: s.text })),
+        cfg
+      )
+        .then((o) => {
+          overview = o;
+        })
+        .catch((err) => {
+          overviewError = err.message || String(err);
+        })
+    : Promise.resolve();
+
   // 每位说话人：把他的片段拼成一条语音（最多 120 秒）单独测语气 + 规则卡；有 LLM 时并行精修
   const speakers = await Promise.all(
     [...bySpeaker.entries()]
@@ -462,22 +478,8 @@ async function handleDiarize(req, res) {
       })
   );
 
-  // 整体互动：配了 LLM 就把带说话人的对话交给聊天概览
-  let overview = null;
-  let overviewError = '';
-  if (cfg) {
-    try {
-      const messages = diar.segments.map((s, i) => ({
-        i,
-        sender: `说话人${s.speaker + 1}`,
-        time: formatClock(s.start),
-        text: s.text,
-      }));
-      overview = await chatOverview(messages, cfg);
-    } catch (err) {
-      overviewError = err.message || String(err);
-    }
-  }
+  // 等整体互动（与逐人精修并行发出，已经跑完了）
+  await overviewPromise;
 
   const llmErrors = [];
   for (const s of speakers) if (s.llmError) { llmErrors.push(s.llmError); break; }
@@ -603,6 +605,11 @@ function isSameOriginRequest(req, hostInfo) {
 
 const server = http.createServer(async (req, res) => {
   try {
+    // 同源隔离（COOP/COEP）：让浏览器内 Whisper 能用 SharedArrayBuffer 开 ORT wasm 多线程；
+    // 页面在服务端模式下只访问同源资源（模型走 /api/hf、LLM 走 /api/llm-chat），不会被 require-corp 拦
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     const hostInfo = parseHostHeader(req.headers.host);
     if (!hostInfo || !ALLOWED_HOSTNAMES.has(hostInfo.hostname)) {
       sendJson(res, 403, { ok: false, error: 'Forbidden: host not allowed' });

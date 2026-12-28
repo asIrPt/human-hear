@@ -139,6 +139,19 @@ npm start        # 等价于 node server.mjs
 - **结果自动滚入视野**：`renderResult / renderChatResult / renderMultiResult / renderError` 末尾调用 `revealResultOnMobile()`，≤640px 时 `scrollIntoView` 到结果面板。
 - 实测（390×844 无头 Chrome）：输入面板高度 987 → 609px；「听一听」从文档 y=973（首屏外）提前到 y=565，宽 254px、首屏可见；点示例分析后 `scrollY=695`、结果面板 `top=0`，`scrollWidth == innerWidth` 无横向溢出；截图检查顶栏/上传区/复选框/示例条/结果卡排版正常。
 
+## 性能优化（0.8.2）
+
+- **服务端改用原生多线程 `sherpa-onnx-node@2.0.4`**（`lib/sherpa-node.mjs` 优先加载，缺失/平台不支持时退回 WASM 包 `sherpa-onnx`；两者都列在 `dependencies`）。本机实测同一份模型：
+  | 场景 | WASM 单线程（0.8.0/0.8.1） | 原生多线程（0.8.2） |
+  |---|---|---|
+  | 16s 双人对话：分离 + 4 段转写 | 3.2–4.9s | **0.70s**（首次进程内还含 ~1.9s 模型加载） |
+  | 56.9s 四人对话：分离 + 10 段转写 | 14–17.5s | **3.35s** |
+  - 线程数 `min(4, floor(核数/2))`；`/api/asr-status` 新增 `runtime: 'native'|'wasm'`、`threads`。
+  - 分离分段模型换 **int8 版 pyannote**（`model.int8.onnx` 1.47MB，替换 5.72MB fp32）：四人中文样例 4 人 10 段时间戳差异 ≤0.3s、结果一致；App assets 文件名 `pyannote-segmentation-3-0-int8.onnx`。
+- **App**：`SenseVoicePlugin` 线程数从固定 2 改为 `min(4, 核数/2)`（SenseVoice + 分段 + 声纹）；新增 `warmup({ diarization? })` 后台预热——页面加载时预热 SenseVoice、勾选多人对话时预热分离模型，首次点「听一听」不用再等模型加载。
+- **LLM 并行**：多人对话的「整体互动」与逐人精修并行发出（服务端 `handleDiarize` 与页面 `buildMultiResult` 都改），少等一轮 LLM。
+- **浏览器内 Whisper 多线程**：`server.mjs` 统一加 `Cross-Origin-Opener-Policy: same-origin` / `Cross-Origin-Embedder-Policy: require-corp` / `Cross-Origin-Resource-Policy: same-origin`；`asr-worker.mjs` 在 `crossOriginIsolated` 时把 ORT `numThreads` 设为 `min(4, 核数-1)`，纯静态托管无这些响应头时自动退回单线程（实测本地带隔离头时 `crossOriginIsolated=true`、浏览器 Whisper 识别正常，0 控制台报错）。
+
 ## 两种分析模式
 
 | 模式 | 怎么开启 | 说明 |

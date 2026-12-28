@@ -730,6 +730,22 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     const noOf = new Map(order.map((id, i) => [id, i + 1]));
     const segs = rawSegs.map((s) => ({ start: s.start, end: s.end, speaker: noOf.get(s.speaker), text: s.text, emotion: s.emotion || '', event: s.event || '' }));
 
+    // 整体互动（LLM）与逐人精修并行发出，省一轮等待
+    let overview = null;
+    let overviewError = '';
+    const overviewPromise = cfg
+      ? chatOverview(
+          segs.map((s, i) => ({ i, sender: `说话人${s.speaker}`, time: formatClockShort(s.start), text: s.text })),
+          cfg
+        )
+          .then((o) => {
+            overview = o;
+          })
+          .catch((err) => {
+            overviewError = (err && err.message) || String(err);
+          })
+      : Promise.resolve();
+
     const speakers = await Promise.all(
       order.map(async (id) => {
         const no = noOf.get(id);
@@ -785,17 +801,8 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
       })
     );
 
-    // 整体互动：配了 LLM 就把带说话人的对话交给聊天概览（和聊天模式同一个提示词）
-    let overview = null;
-    let overviewError = '';
-    if (cfg) {
-      try {
-        const messages = segs.map((s, i) => ({ i, sender: `说话人${s.speaker}`, time: formatClockShort(s.start), text: s.text }));
-        overview = await chatOverview(messages, cfg);
-      } catch (err) {
-        overviewError = (err && err.message) || String(err);
-      }
-    }
+    // 等整体互动（与逐人精修并行发出，和聊天模式共用同一个概览提示词）
+    await overviewPromise;
     const errors = [];
     for (const sp of speakers) {
       if (sp.llmError) {
@@ -1701,6 +1708,15 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
     if (file) handleAudioBlob(file, file.name);
   });
 
+  // App 里勾选多人对话时顺手预热分离模型（后台加载，不阻塞）
+  if (multiToggle) {
+    multiToggle.addEventListener('change', () => {
+      if (!multiToggle.checked || !isNativeApp()) return;
+      const sv = getSenseVoicePlugin();
+      if (sv && typeof sv.warmup === 'function') sv.warmup({ diarization: true }).catch(() => {});
+    });
+  }
+
   recordBtn.addEventListener('click', () => {
     if (voice.recorder && voice.recorder.state !== 'inactive') stopRecording();
     else startRecording();
@@ -1790,8 +1806,10 @@ import { transcribeInBrowser, isBrowserAsrLoaded } from '/asr-browser.mjs';
                 asrStatus.textContent = `SenseVoice 初始化失败：${st.error}`;
                 asrStatus.className = 'asr-status err';
               } else {
-                asrStatus.textContent = 'App 内置 ASR：SenseVoice-small（sherpa-onnx，离线；首次识别时加载模型）';
+                asrStatus.textContent = 'App 内置 ASR：SenseVoice-small（sherpa-onnx，离线；正在后台加载模型）';
                 asrStatus.className = 'asr-status';
+                // 后台预热：先加载好模型，首次点「听一听」不用再等
+                if (typeof sv.warmup === 'function') sv.warmup().catch(() => {});
               }
               return;
             }

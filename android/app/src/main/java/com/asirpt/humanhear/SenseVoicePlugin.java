@@ -49,7 +49,7 @@ public class SenseVoicePlugin extends Plugin {
     private static final String TAG = "SenseVoicePlugin";
     private static final String MODEL_ASSET = "public/models/sense-voice/model.int8.onnx";
     private static final String TOKENS_ASSET = "public/models/sense-voice/tokens.txt";
-    private static final String DIAR_SEG_ASSET = "public/models/sense-voice/diarization/pyannote-segmentation-3-0.onnx";
+    private static final String DIAR_SEG_ASSET = "public/models/sense-voice/diarization/pyannote-segmentation-3-0-int8.onnx";
     private static final String DIAR_EMB_ASSET = "public/models/sense-voice/diarization/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx";
     private static final String DIAR_BACKEND = "sherpa-onnx · SenseVoice + pyannote + campplus";
     private static final int SAMPLE_RATE = 16000;
@@ -67,6 +67,12 @@ public class SenseVoicePlugin extends Plugin {
     private static String stripTag(String s) {
         if (s == null) return "";
         return s.replace("<|", "").replace("|>", "").trim();
+    }
+
+    // CPU 线程数：一半核心、封顶 4（比原来的固定 2 线程快；WASM 版无意义，这里跑的是原生库）
+    private static int ioThreads() {
+        int n = Runtime.getRuntime().availableProcessors();
+        return Math.max(1, Math.min(4, n / 2));
     }
 
     private static float[] decodePcm(String audio) {
@@ -101,7 +107,7 @@ public class SenseVoicePlugin extends Plugin {
             OfflineModelConfig model = new OfflineModelConfig();
             model.setSenseVoice(sv);
             model.setTokens(TOKENS_ASSET);
-            model.setNumThreads(2);
+            model.setNumThreads(ioThreads());
             model.setProvider("cpu");
             model.setDebug(false);
 
@@ -127,9 +133,9 @@ public class SenseVoicePlugin extends Plugin {
         OfflineSpeakerSegmentationPyannoteModelConfig pyannote =
                 new OfflineSpeakerSegmentationPyannoteModelConfig(DIAR_SEG_ASSET, 0.1f);
         OfflineSpeakerSegmentationModelConfig seg =
-                new OfflineSpeakerSegmentationModelConfig(pyannote, 2, false, "cpu");
+                new OfflineSpeakerSegmentationModelConfig(pyannote, ioThreads(), false, "cpu");
         SpeakerEmbeddingExtractorConfig emb =
-                new SpeakerEmbeddingExtractorConfig(DIAR_EMB_ASSET, 2, false, "cpu");
+                new SpeakerEmbeddingExtractorConfig(DIAR_EMB_ASSET, ioThreads(), false, "cpu");
         FastClusteringConfig cluster = new FastClusteringConfig(numClusters, threshold, false);
         return new OfflineSpeakerDiarizationConfig(seg, emb, cluster, 0.3f, 0.5f);
     }
@@ -177,6 +183,25 @@ public class SenseVoicePlugin extends Plugin {
         d.put("state", diarState);
         d.put("error", diarError != null ? diarError : "");
         ret.put("diarization", d);
+        call.resolve(ret);
+    }
+
+    /** 后台预热：提前加载 SenseVoice（可选连说话人分离模型一起），让首次「听一听」不用等模型加载 */
+    @PluginMethod
+    public void warmup(PluginCall call) {
+        final boolean withDiarization = Boolean.TRUE.equals(call.getBoolean("diarization", false));
+        executor.execute(() -> {
+            try {
+                synchronized (this) {
+                    ensureRecognizer();
+                    if (withDiarization) ensureDiarizer(-1, 0.5f);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "warmup failed", t);
+            }
+        });
+        JSObject ret = new JSObject();
+        ret.put("started", true);
         call.resolve(ret);
     }
 
