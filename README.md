@@ -29,7 +29,7 @@ npm start        # 等价于 node server.mjs
   - `analyzeText(raw, { fromAsr:true })` / `analyzeVoiceSamples(samples, { text, fromAsr:true })`：`typingOnly` 规则（`period-short` 短句加句号、`ellipsis` 省略号收尾、`qmark-multi` 连用问号、`excl-multi` 连用感叹号）**在文字来自 ASR 时跳过**；手填文字与聊天记录照旧生效。
   - 所有 ASR 来源都带 `fromAsr`：页面单句语音、App 单句（含 LLM 纠错后的重算 `processVoiceWithLLM`）、服务端 `/api/analyze-voice`、多人对话逐人分析（页面 `buildMultiResult` 与 `server.mjs handleDiarize`）。
   - LLM 提示词在【原句】后追加说明：“原句由语音自动转写得到，标点是识别模型自动添加的，不代表对方的打字或标点习惯”。
-  - 单测：手打「有点离谱了。」命中 `period-short`（0.5 分）；`fromAsr` 同文 0 个 cue、0 分；手打「真的吗？？」命中 `qmark-multi`，`fromAsr` 不命中；LLM 纠错若回带「。」也会被 strip 掉，不会误判成“已纠错”。
+  - 单测（[`tests/run-tests.mjs`](./tests/run-tests.mjs)，`npm test`）：手打「有点离谱了。」命中 `period-short`（0.5 分）；`fromAsr` 同文 0 个 cue、0 分；手打「真的吗？？」命中 `qmark-multi`，`fromAsr` 不命中；LLM 纠错若回带「。」也会被 strip 掉，不会误判成“已纠错”。
 - **ASR 前处理与纠错（0.6.2 起）**：
   - 送识别前先过 `lib/audio-prep.mjs` 的 `prepareForAsr()`：20ms 帧能量找语音段 → 裁掉首尾静音（各留 150ms）→ 把 >0.7 秒的停顿压到约 0.5 秒 → 峰值归一到 0.7（上限 +18dB）；整段静音直接不送识别。**只改送 ASR 的拷贝**，语气分析仍用原始采样（绝对音量/停顿特征不变）。
   - 规则层同音修正 `lib/asr-fix.mjs`：`你慢吧→你忙吧`、`改天在说→改天再说`、`好把→好吧` 等保守替换，纯离线可用。
@@ -46,7 +46,7 @@ npm start        # 等价于 node server.mjs
   - App 里不再用浏览器内的 Whisper WASM，换成原生插件 `SenseVoicePlugin.java`（`window.Capacitor.Plugins.SenseVoice`）：调 `sherpa-onnx-2.0.4.aar` 的 `OfflineRecognizer` + `OfflineSenseVoiceModelConfig`（`language=zh`、`useInverseTextNormalization=true`、`greedy_search`、CPU 2 线程），模型是 `model.int8.onnx`（228MB）+ `tokens.txt`，以 assets 路径 `public/models/sense-voice/…` 读取。
   - 模型在 APK 里**不压缩存储**（`androidResources.noCompress += ['onnx']`），sherpa-onnx 直接从 APK assets 读；首次识别时懒加载（加载耗时会计入返回的 `elapsedMs`），识别在单线程后台线程池里跑。
   - `transcribe({ audio: base64(Int16LE mono 16k) }) → { text, lang, emotion, event, elapsedMs }`；`status() → { available, state: idle|loading|ready|error, error }`。页面处理顺序不变：VAD 前处理 → SenseVoice → 规则同音修正 → 可选 LLM 纠错/卡片；提示卡会显示 `sherpa-onnx · SenseVoice` 来源以及情绪/事件标签。
-  - 为压体积：原生库只保留 `arm64-v8a`（`abiFilters`），APK 不再带 Whisper 模型与 transformers/ort 的 wasm（`scripts/build-web.mjs --app` 只装 `public + lib + models/sense-voice`），APK 约 **268MB**。
+  - 为压体积：原生库只保留 `arm64-v8a`（`abiFilters`），APK 不再带 Whisper 模型与 transformers/ort 的 wasm（`scripts/build-web.mjs --app` 只装 `public + lib + models/sense-voice`）；当前版本（0.8.4）APK 约 **297MB**（0.7.0 刚切 SenseVoice 时约 268MB，0.8.0 加入说话人分离模型后约 301MB，0.8.2 把分段模型换成 int8 后回落到 297MB）。
   - 本机实测（Node 版 sherpa-onnx 2.0.4 + 同一份 int8 模型）：官方 5.59s 中文测试音频 710ms、PowerShell TTS「没事，你忙吧。」329ms，转写文本正确。
   - Web / 纯静态 / 桌面端不变：仍用 8790 large-v3-turbo 或浏览器内 Whisper WASM。
 - **LLM**：App 内用 `CapacitorHttp.post` 原生请求（绕开 WebView CORS），设置里照常填 baseUrl / apiKey / model。
@@ -128,12 +128,12 @@ npm start        # 等价于 node server.mjs
 
 - **能力来源**：
   - 服务端（`http://127.0.0.1:5183`）：`lib/sherpa-node.mjs` 用 npm `sherpa-onnx@2.0.4`（WASM 内核，单线程）加载 SenseVoice + pyannote segmentation-3 + 3D-Speaker campplus(zh-cn) 声纹；`POST /api/diarize` 返回逐段转写 + 每位说话人的规则/LLM 卡片 + 互动概览。
-  - App（0.8.0+）：`SenseVoicePlugin.diarize({ audio, numSpeakers })` 调 AAR 里的 `OfflineSpeakerDiarization` 做分离+逐段 SenseVoice 转写（assets 里多打包 `diarization/pyannote-segmentation-3-0.onnx` 5.7MB + `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` 27MB，APK 约 301MB）；逐人语气/规则/LLM 卡片与互动概览由页面 `buildMultiResult()` 在本地算（与单句模式同一套内核算），原生只返回原始片段。
+  - App（0.8.0+）：`SenseVoicePlugin.diarize({ audio, numSpeakers })` 调 AAR 里的 `OfflineSpeakerDiarization` 做分离+逐段 SenseVoice 转写（assets 里多打包 `diarization/pyannote-segmentation-3-0-int8.onnx` 1.47MB（0.8.0 初版用 fp32 `model.onnx` 5.7MB）+ `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` 27MB，APK 约 297MB）；逐人语气/规则/LLM 卡片与互动概览由页面 `buildMultiResult()` 在本地算（与单句模式同一套内核算），原生只返回原始片段。
   - 纯静态网页：不支持（选项自动禁用并提示用 Node 服务或 App）。
 - **参数**：`numSpeakers` 不传/0 = 自动判断人数（`-1`）；可传 1–8 指定人数；聚类阈值 0.5；`minDurationOn 0.3s / minDurationOff 0.5s`；相邻同说话人且间隔 <0.35s 的片段合并；空文本 / <0.1s 片段丢弃；说话人按首次出现顺序编号（说话人1、说话人2…，**不代表真实身份**）。
 - **本机实测**（Node 版 sherpa-onnx + 同一份模型）：
   - `1-two-speakers-en.wav`（16s）：分离出 2 人 4 段，分离+转写约 3.2s；
-  - `0-four-speakers-zh.wav`（56.86s）：分离出 4 人 10 段，中文转写全部正确（“这是一个测试说话人日志的音频…”等），约 14–17s；
+  - `0-four-speakers-zh.wav`（56.86s）：分离出 4 人 10 段，中文转写全部正确（“这是一个测试说话人日志的音频…”等），约 14–17s（WASM 单线程数据；0.8.2 起服务端改原生多线程后约 3.3s，见“性能优化”）；
   - 无头 Chrome 走 server 模式：上传 16s wav → 页面显示「多人对话录音分析 · 2 位说话人 · 4 段语音」+ 两位说话人卡片 + 时间轴；配 mock LLM 后出现「整体互动」概览与逐人「LLM 精判」；App 原生 mock（`diarize`）同一套页面逻辑通过，控制台 0 报错。
 - **限制**：仅凭声音只能区分“说话人几”，不知道真实身份；抢话/重叠说话/背景电视声/方言/极短语气词归属会不稳；3 人以上精度下降；单段上限 3 分钟，每位说话人最多取 120 秒音频测语气；WASM 版服务端比原生慢（约 1/4–1/3 实时）。
 
@@ -235,6 +235,21 @@ human-hear/
 ≥ 4.6 为「很可能」，≥ 2.5 为「可能」，其余为「像字面意思」。
 （「好。」「嗯嗯」这类单字短回复和单独的句号只算弱信号，不会因此升到「可能」。）
 
+## 测试
+
+```bash
+npm test        # = node tests/run-tests.mjs
+```
+
+[`tests/run-tests.mjs`](./tests/run-tests.mjs) 是零依赖的 Node 单测（离线，不需要模型/网络/浏览器），当前 19 项全过，覆盖：
+
+- `lib/rules.mjs`：手打 vs `fromAsr` 的标点习惯规则（`period-short` / `ellipsis` / `qmark-multi` / `excl-multi` 只在手打时生效；词句类规则照旧）；语音分析 `fromAsr=true` 时保留语气类 cue、去掉 `period-short`；
+- `lib/asr-fix.mjs`：`applyAsrFixes` 同音字修正（你慢吧/改天在说/在见/好把…，正常用法不误伤）、`stripAsrTrailingPeriod` 句尾句号剥离（保留 `？` 与小数点）；
+- `lib/audio-prep.mjs`：`prepareForAsr` 静音裁剪 / 长停顿压缩 / 峰值归一（增益封顶 8 倍）、原始采样不被改动、整段静音判定、`floatsToPcm16`；
+- `lib/llm.mjs` + `lib/pipeline.mjs`：mock `setLLMTransport` 测 `correctAsrText`（正常纠错、去「修正后：」前缀、解释性输出放弃）与 `processVoiceWithLLM`（纠错→重算→出卡、纠错失败不影响卡片、纠错回带句号被剥离且不算改动、LLM 提示词在 ASR 场景带“标点由识别模型自动添加”的说明）。
+
+依赖 228MB 模型 / 原生库 / 浏览器的集成验证（SenseVoice、说话人分离、无头 Chrome 端到端）不在仓内单测里，做法见上文各节“本机实测”说明。
+
 ## API
 
 - `GET /api/health` → `{ ok, name, version }`
@@ -262,3 +277,9 @@ human-hear/
 - 所有请求先过 **Host 白名单**：只认 `127.0.0.1` / `localhost` / `[::1]` 以及 `HOST` 实际绑定的地址；`Host: evil.example` 这类 DNS rebinding 直接 403。确实要经受信反代 / Tailscale 访问时，启动加 `ALLOWED_HOSTS=你的域名`（逗号分隔多个，只写主机名）显式放行；反代转发过来的 `Host` 里的端口要和页面 `Origin` 的端口一致（非默认端口尤其注意），否则会被同源校验拒绝。
 - 带了 `Origin` 的请求按**完整 origin** 校验：协议（loopback 只接受 http）、主机名、端口都要与 `Host` 一致；别的端口上的本机页面（如 `Origin: http://127.0.0.1:9999`）、跨站页面、`Origin: null` 都是 403；`/api/*` 的 POST 还要求 `Content-Type: application/json`（否则 415）。curl 等不带 Origin 的本地脚本不受影响。
 - `llm.baseUrl` 是使用者自己填的，服务端会向它发请求——这等于一个受控的对外请求口，只适合在本机/可信环境自用。
+
+## 许可
+
+[MIT](./LICENSE) © 2026 asIrPt
+
+语气测量的构念口径参考 [asIrPt/AI-hear](https://github.com/asIrPt/AI-hear)（MIT）的 `prosody-core`；SenseVoice、sherpa-onnx、pyannote segmentation、3D-Speaker 等模型与依赖遵循各自的上游许可。

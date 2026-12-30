@@ -6,6 +6,7 @@
   "private": true,
   "scripts": {
     "start": "node server.mjs",
+    "test": "node tests/run-tests.mjs",
     "dev": "node server.mjs",
     "build:web": "node scripts/build-web.mjs",
     "build:app:web": "node scripts/build-web.mjs --app",
