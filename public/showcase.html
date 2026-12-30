@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>居心“可”测 · 人声分析展示</title>
+  <meta name="description" content="居心“可”测（human-hear）人声分析展示页：一句话有没有别的意思、可能是什么、凭哪些线索；六项语气测量、真实例句现场试读、换一种说法怎么说更清楚。" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23b45309'/%3E%3Cpath d='M8 16h2M12 11v10M16 8v16M20 12v8M23 15v2' stroke='%23fffdf8' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/showcase.css" />
+</head>
+<body>
+  <a class="skip" href="#main">跳到正文</a>
+
+  <header class="nav" id="nav">
+    <div class="nav-in">
+      <a class="brand" href="#top" aria-label="居心可测 展示页 返回顶部">
+        <svg class="mark" viewBox="0 0 40 40" aria-hidden="true">
+          <rect width="40" height="40" rx="10" fill="#b45309" />
+          <path d="M9 21h2.5M14.5 14v12M20 9.5v21M25.5 15v10M31 19.5v1" stroke="#fffdf8" stroke-width="2.6" stroke-linecap="round" />
+        </svg>
+        <span class="brand-text">
+          <strong>居心“可”测</strong>
+          <em>人声分析 · 展示页</em>
+        </span>
+      </a>
+      <nav class="nav-links" aria-label="页内导航">
+        <a href="#reads" data-nav="reads">它怎么读</a>
+        <a href="#voice" data-nav="voice">六项语气</a>
+        <a href="#try" data-nav="try">试一试</a>
+        <a href="#say" data-nav="say">怎么说更清楚</a>
+      </nav>
+      <a class="nav-cta" href="/index.html">打开分析台 <span aria-hidden="true">→</span></a>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- ── 首屏 ─────────────────────────────────────────── -->
+    <section class="hero" id="top" aria-labelledby="heroTitle">
+      <div class="hero-copy">
+        <p class="kicker">human-hear · 听一句话，也听它没说的那部分</p>
+        <h1 id="heroTitle">一句话，<br /><span class="hl">不止</span>字面那一层。</h1>
+        <p class="lead">给需要听懂潜台词的人：把一句话放进来，看它<strong>有没有别的意思、可能是什么、凭哪些线索</strong>。也给想把话说清楚的人：看清语气是怎么被读出来的，再决定怎么开口。</p>
+        <div class="hero-cta">
+          <a class="btn primary" href="#try">试一试真实例句</a>
+          <a class="btn ghost" href="#reads">先看它怎么读</a>
+        </div>
+        <ul class="hero-facts" aria-label="引擎规模">
+          <li><b>25</b><span>条文字规则</span></li>
+          <li><b>12</b><span>类信号</span></li>
+          <li><b>6</b><span>项语气测量</span></li>
+          <li><b>3</b><span>档结论</span></li>
+        </ul>
+      </div>
+
+      <div class="hero-visual">
+        <div class="wave" id="heroWave" aria-hidden="true"></div>
+        <article class="peek" aria-label="提示卡示例：没事，你忙吧。">
+          <div class="peek-top">
+            <span class="peek-tag">提示卡 · 文字</span>
+            <span class="verdict high" id="peekVerdict">很可能另有意思</span>
+          </div>
+          <p class="peek-quote">“没事，你忙吧。”</p>
+          <div class="peek-block">
+            <h3>居心“可”测</h3>
+            <ul class="peek-subs" id="peekSubs"></ul>
+          </div>
+          <div class="peek-block">
+            <h3>线索</h3>
+            <div class="peek-cues" id="peekCues"></div>
+          </div>
+          <div class="peek-block">
+            <h3>如果对方这样说，你可以这样回</h3>
+            <p class="peek-reply" id="peekReply"></p>
+          </div>
+          <p class="peek-foot">规则引擎现场计算 · 与 human-hear 分析台同一套代码</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- ── 01 读法 ──────────────────────────────────────── -->
+    <section class="section" id="reads" aria-labelledby="readsTitle">
+      <header class="sec-head">
+        <p class="kicker">01 · 读法</p>
+        <h2 id="readsTitle">三步，把一句话读成一张提示卡</h2>
+        <p class="sec-lead">它不下定论。每读一句，只回答三个问题——也就是提示卡上固定的三栏。</p>
+      </header>
+      <ol class="steps">
+        <li class="step">
+          <div class="step-top"><span class="step-no">01</span><span class="step-q">有没有别的意思</span></div>
+          <h3>结论</h3>
+          <p>命中的信号按权重累加，信号种类越多再加一点分，最后落在三档里，一眼看出要不要多留个心。</p>
+          <div class="levels" role="list" aria-label="三档结论">
+            <span class="verdict high" role="listitem">很可能另有意思</span>
+            <span class="verdict medium" role="listitem">可能另有所指</span>
+            <span class="verdict low" role="listitem">听起来像字面意思</span>
+          </div>
+          <p class="step-meta">信号分 ≥ 4.6 / ≥ 2.5 / 其余</p>
+        </li>
+        <li class="step">
+          <div class="step-top"><span class="step-no">02</span><span class="step-q">可能是什么</span></div>
+          <h3>居心“可”测</h3>
+          <p>从命中的信号里挑出最多三条潜台词，按权重排序，每条都标出有多确定。整句分低时，不会把弱信号硬说成潜台词。</p>
+          <div class="levels" role="list" aria-label="潜台词可能性标签">
+            <span class="lik high" role="listitem">很可能</span>
+            <span class="lik medium" role="listitem">可能</span>
+            <span class="lik low" role="listitem">弱信号</span>
+          </div>
+          <p class="step-extra">每条潜台词后面都跟着“依据”，方便你回去核对原文。</p>
+        </li>
+        <li class="step">
+          <div class="step-top"><span class="step-no">03</span><span class="step-q">凭什么这么说</span></div>
+          <h3>线索</h3>
+          <p>每个判断都落回原文：是哪个词、哪种句式、哪个标点，或哪一项语气测量。下面四类会单独记成「缓和信号」，不计入可疑分，只说明对方在放软语气：</p>
+          <div class="levels" role="list" aria-label="四类缓和信号">
+            <span class="soft-chip" role="listitem">波浪号</span>
+            <span class="soft-chip" role="listitem">连串「哈哈」</span>
+            <span class="soft-chip" role="listitem">表情 / emoji</span>
+            <span class="soft-chip" role="listitem">亲昵称呼</span>
+          </div>
+          <p class="step-extra">读卡顺序：先看结论，再看潜台词，最后核线索。</p>
+        </li>
+      </ol>
+    </section>
+
+    <!-- ── 02 六项语气 ──────────────────────────────────── -->
+    <section class="section" id="voice" aria-labelledby="voiceTitle">
+      <header class="sec-head">
+        <p class="kicker">02 · 声音</p>
+        <h2 id="voiceTitle">放一段语音，声音里多出六项测量</h2>
+        <p class="sec-lead">文字看“说了什么、怎么用词”，声音看“说的时候是什么状态”。它只量语速、停顿、音高、句尾、音量和重音，不贴“开心 / 生气”这类情绪标签。</p>
+      </header>
+      <div class="voice-grid">
+        <article class="vcard">
+          <div class="v-head"><span class="v-no">01</span><h3>语速</h3></div>
+          <p class="v-body">按发声段算每秒字数，先扣掉停顿，不被沉默带偏。偏快可能急切、紧张或兴奋；偏慢可能在斟酌、犹豫，或心里有点沉。</p>
+          <p class="v-rule"><b>阈值</b> ≥ 5.5 字/秒 偏快 · ≤ 3.0 字/秒 偏慢</p>
+        </article>
+        <article class="vcard">
+          <div class="v-head"><span class="v-no">02</span><h3>停顿</h3></div>
+          <p class="v-body">比语音电平低 20 dB、持续 0.25 秒以上才算一次停顿。停顿多或长，可能在犹豫、斟酌、欲言又止；开口前先停一会儿，可能是话不太好开口。</p>
+          <p class="v-rule"><b>阈值</b> 占比 ≥ 18%（且 ≥ 2 次）或最长 ≥ 0.9 秒 · 开口前 ≥ 0.8 秒</p>
+        </article>
+        <article class="vcard">
+          <div class="v-head"><span class="v-no">03</span><h3>音高起伏</h3></div>
+          <p class="v-body">只统计清晰度够的帧，并剔除偶发跳八度的离群点。波动大，情绪比较外放；几乎一条直线，可能在克制、敷衍，或者只是累了。</p>
+          <p class="v-rule"><b>阈值</b> 波动 ≥ 3.0 半音 起伏大 · ≤ 1.0 半音 平坦</p>
+        </article>
+        <article class="vcard">
+          <div class="v-head"><span class="v-no">04</span><h3>句尾走向</h3></div>
+          <p class="v-body">只看最后 0.4 秒。句尾往上走，像在反问、试探、期待回应；往下掉得多，语气在收束，可能偏疲惫、失落或冷淡一点。</p>
+          <p class="v-rule"><b>阈值</b> 上扬 ≥ 1.2 半音 · 下沉 ≥ 2.5 半音</p>
+        </article>
+        <article class="vcard">
+          <div class="v-head"><span class="v-no">05</span><h3>音量走势</h3></div>
+          <p class="v-body">比较前后半段的响度。越说越轻，可能底气不足、失望或准备退让；越说越响，情绪在往上走，可能着急，也可能在施压。</p>
+          <p class="v-rule"><b>口径</b> 后半段比前半段明显变轻 = 渐弱 · 明显变响 = 渐强</p>
+        </article>
+        <article class="vcard">
+          <div class="v-head"><span class="v-no">06</span><h3>重音</h3></div>
+          <p class="v-body">比周围明显更高或更响的那几个字，会被标成重音——那里多半是对方真正想让你听进去的重点，回应时先接住它。</p>
+          <p class="v-rule"><b>阈值</b> 高出基线 2 半音或 4 dB 以上，持续 ≥ 0.1 秒</p>
+        </article>
+      </div>
+      <p class="voice-note">口径与阈值来自 lib/prosody.mjs，参考 AI-hear（MIT）的 prosody-core 口径；提示仅基于文字与语气信号，脱离上下文可能误读，语气测量也会受录音质量影响。</p>
+    </section>
+
+    <!-- ── 03 试一试 ────────────────────────────────────── -->
+    <section class="section" id="try" aria-labelledby="tryTitle">
+      <header class="sec-head">
+        <p class="kicker">03 · 试一试</p>
+        <h2 id="tryTitle">写一句，或者加一段语音</h2>
+        <p class="sec-lead">这里的卡片不是截图，是浏览器里现算的——和 human-hear 分析台跑的是同一套规则与语气模块。</p>
+      </header>
+
+      <div class="demo">
+        <div class="demo-panel panel">
+          <div class="demo-head">
+            <label class="field-label" for="demoText">对方说的话</label>
+            <span class="counter" id="demoCount">0 / 300 字</span>
+          </div>
+          <textarea id="demoText" class="demo-text" maxlength="300" rows="3" placeholder="例如：没事，你忙吧。&#10;也可以把前后几句一起贴上，判断会更准。" spellcheck="false"></textarea>
+
+          <div class="samples" id="demoSamples" role="group" aria-label="示例句子">
+            <span class="samples-label">试试</span>
+            <button class="chip" type="button" data-text="没事，你忙吧。">没事，你忙吧。</button>
+            <button class="chip" type="button" data-text="行吧，随便你。">行吧，随便你。</button>
+            <button class="chip" type="button" data-text="改天再说吧，最近有点忙。">改天再说吧</button>
+            <button class="chip" type="button" data-text="你可真行啊。">你可真行啊。</button>
+            <button class="chip" type="button" data-text="呵呵，厉害了。">呵呵，厉害了。</button>
+            <button class="chip" type="button" data-text="算了，当我没说。">算了，当我没说。</button>
+            <button class="chip" type="button" data-text="在吗？想问你个事，不知道方不方便。">在吗？想问你个事</button>
+            <button class="chip" type="button" data-text="今天天气不错，出去走走？" title="字面句示例：看看没有信号时卡片长什么样">今天天气不错，出去走走？</button>
+          </div>
+
+          <div class="voice-attach">
+            <label class="attach-btn" for="demoAudio">
+              <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11a3 3 0 0 1-6 0V6a3 3 0 0 1 6 0v9a5 5 0 0 1-10 0"/><path d="M18 10v5a6 6 0 0 1-6 6"/></svg>
+              <span id="attachLabel">加一段语音（可选）</span>
+            </label>
+            <input id="demoAudio" type="file" accept="audio/*,video/mp4,video/webm,video/ogg" hidden />
+            <button id="removeAudio" class="link-btn" type="button" hidden>移除语音</button>
+            <audio id="demoPlayer" controls hidden></audio>
+          </div>
+          <p class="demo-hint">语音可以只测语气；在文字框里补上它说的话，会和文字线索一起判断。音频只在本机浏览器里解码，不上传。</p>
+          <p class="demo-error" id="demoError" role="alert" hidden></p>
+
+          <div class="demo-actions">
+            <button id="analyzeBtn" class="btn primary" type="button">读一读</button>
+            <button id="clearBtn" class="btn ghost" type="button">清空</button>
+          </div>
+        </div>
+
+        <div class="demo-out" id="resultRegion" aria-live="polite">
+          <div class="card-empty">
+            <p class="empty-k">提示卡</p>
+            <h3>写一句话，或者加一段语音</h3>
+            <p>结果会显示在这里：有没有别的意思、可能是什么、凭哪些线索。</p>
+          </div>
+        </div>
+      </div>
+      <noscript><p class="voice-note">这一页的示例与试读需要浏览器启用 JavaScript 才能现场计算。</p></noscript>
+    </section>
+
+    <!-- ── 04 怎么说更清楚 ──────────────────────────────── -->
+    <section class="section" id="say" aria-labelledby="sayTitle">
+      <header class="sec-head">
+        <p class="kicker">04 · 怎么说</p>
+        <h2 id="sayTitle">想被读对，就把话说完整</h2>
+        <p class="sec-lead">同一件事，换几个词，读出来的意思就变了。左边是引擎的真实读法，右边是一种更不容易被误读的说法——两边的“引擎读到”都是这一页现场算的。</p>
+      </header>
+      <div class="say-list" id="sayList"></div>
+
+      <div class="principles">
+        <h3>三条可以直接用的说话习惯</h3>
+        <ol>
+          <li><b>把退路换成时间。</b>“改天再说”没有日期，听起来就是婉拒；换成具体哪一天、哪个方案，对方才不用猜。</li>
+          <li><b>把反话换成感受加原因。</b>“你可真行啊”会被读成明褒暗贬；说“我不太满意刚才的处理，想说说我的想法”，意思就只剩一个。</li>
+          <li><b>把撤退换成直接说需要。</b>“没事，你忙吧”“算了，当我没说”会被读成委屈和失落；把“我有点失落，忙完记得找我”说出口，比等对方发现更有用。</li>
+        </ol>
+        <p class="principles-foot">语音上也一样：重要的话别越说越轻，关键字加重一点，句尾落稳，停顿留够——这几项恰好就是上面六项测量在量的东西。</p>
+      </div>
+    </section>
+
+    <!-- ── 收尾 ─────────────────────────────────────────── -->
+    <section class="closing" aria-labelledby="closeTitle">
+      <div>
+        <p class="kicker">最后</p>
+        <h2 id="closeTitle">它给你多看一眼的理由，不替你做决定</h2>
+        <p>提示只看文字信号和语气测量，脱离上下文可能误读。同样是“没事”，可能是真的没事，也可能是失望后的撤退。所以读完卡片，先确认，再回应。</p>
+      </div>
+      <div class="closing-cta">
+        <a class="btn primary" href="/index.html">去分析台：文字 · 语音 · 聊天记录</a>
+        <p>分析台还支持：录一段 / 录系统音 · 聊天记录最多 200 条 · 多人对话区分说话人 · 可选接入大模型精判</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p>居心“可”测 · human-hear 0.8.4 · 分析全部在浏览器里完成，文字与语音只留在本机（仅在你配置了模型接口时发给它）。</p>
+    <p class="foot-links"><a href="/index.html">分析台</a><span aria-hidden="true">·</span><a href="/showcase.html" aria-current="page">展示页</a></p>
+  </footer>
+
+  <script type="module" src="/showcase.js"></script>
+</body>
+</html>

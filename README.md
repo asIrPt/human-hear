@@ -62,9 +62,9 @@ npm start        # 等价于 node server.mjs
   node scripts/fetch-native-assets.mjs   # 首次：下载 sherpa-onnx-2.0.4.aar → android/app/libs/，SenseVoice 模型 → data/models/sherpa/sense-voice/
   npm run build:app:web                  # = node scripts/build-web.mjs --app，组装 App 用 dist（SenseVoice only）
   npx cap sync android
-  $env:JAVA_HOME='<你的 JDK 目录>'; $env:ANDROID_HOME='<你的 Android SDK 目录>'
+  $env:JAVA_HOME='<你的 JDK 目录>'; $env:ANDROID_HOME='<你的 Android SDK 目录>'   # 按本机实际路径替换
   cd android; .\gradlew.bat assembleDebug
-  # 产物：android/app/build/outputs/apk/debug/app-debug.apk（debug 签名，约 268MB，仅 arm64-v8a）
+  # 产物：android/app/build/outputs/apk/debug/app-debug.apk（debug 签名，约 297MB，仅 arm64-v8a）
   ```
   不想重新打 App 时网页版仍用 `npm run build:web`（Whisper + vendor）做静态包/无头测试。
   若 Maven Central 拉依赖不稳，可在 `GRADLE_USER_HOME/init.d/` 放一个把 `repo.maven.apache.org`/`dl.google.com` 重写到 `maven.aliyun.com` 的 init 脚本（本机构建时用过）。
